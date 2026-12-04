@@ -29,6 +29,7 @@ import {
   KeyRound
 } from 'lucide-react';
 import { formatCurrency } from '../../utils/pixHelper';
+import { formatPhoneQuick } from '../../utils/shareHelper';
 import { PWAInstallButton } from '../pwa/PWAInstallButton';
 
 export const Sidebar: React.FC = () => {
@@ -219,7 +220,11 @@ export const Sidebar: React.FC = () => {
             <Phone className="w-4 h-4 text-emerald-600 group-hover:scale-110 transition-transform shrink-0" />
             <div className="text-left min-w-0">
               <span className="block text-xs font-bold leading-tight truncate">Vendedor & WhatsApp</span>
-              <span className="text-[10px] text-emerald-700 block truncate">{activeSeller?.name || 'Vendedor'}</span>
+              <span className="text-[10px] text-emerald-700 block truncate font-mono">
+                {activeSeller?.whatsapp
+                  ? `${activeSeller?.name || 'Vendedor'} • ${formatPhoneQuick(activeSeller.whatsapp)}`
+                  : (activeSeller?.name || 'Vendedor')}
+              </span>
             </div>
           </div>
           <span className="text-[9px] bg-emerald-600 text-white px-1.5 py-0.5 rounded-md font-black shrink-0">

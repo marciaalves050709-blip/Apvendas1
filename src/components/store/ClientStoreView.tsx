@@ -61,7 +61,7 @@ import {
 import QRCode from 'qrcode';
 import confetti from 'canvas-confetti';
 import { PWAInstallButton } from '../pwa/PWAInstallButton';
-import { syncStoreToServer } from '../../utils/shareHelper';
+import { syncStoreToServer, formatPhoneQuick } from '../../utils/shareHelper';
 
 const ALL_CATEGORIES: Category[] = [
   'Salão de Beleza',
@@ -104,10 +104,12 @@ export const ClientStoreView: React.FC = () => {
     setProductModalProduct,
     currentCompany,
     setActiveTab,
+    activeTab,
     activeSeller,
     sellers,
     isSellerWhatsappModalOpen,
     isCompanyAreaUnlocked,
+    isCompanyPasswordModalOpen,
     openCompanyAreaUnlock,
     lockCompanyArea,
     setIsSellerWhatsappModalOpen,
@@ -118,18 +120,39 @@ export const ClientStoreView: React.FC = () => {
     triggerOneClickUpdate,
     appVersion,
     hasRegisteredCompany,
-    registerMerchantWorkspace
+    registerMerchantWorkspace,
+    ownedCompanyIds
   } = useApp();
 
-  // Detect if current URL explicitly targets a shared store (/loja/:slug, /l/:code, ?loja=, ?zap=)
+  // Detect if current URL explicitly targets a shared store (/loja/:slug, /l/:code, ?loja=, ?zap=), ignoring placeholders
   const isSharedStoreUrl = useMemo(() => {
     if (typeof window === 'undefined') return false;
+    const isPlaceholderVal = (val: string | null) => {
+      if (!val) return true;
+      const clean = val.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '');
+      return !clean || ['minhaloja', 'loja', 'minhaempresa', 'empresaprincipal', 'appvendas', 'empresa', 'lojaprincipal'].includes(clean);
+    };
     const p = window.location.pathname || '';
-    if (p.startsWith('/loja/') || p.startsWith('/l/')) return true;
+    if (p.startsWith('/loja/')) {
+      const seg = decodeURIComponent(p.slice('/loja/'.length).split('/')[0] || '');
+      if (!isPlaceholderVal(seg)) return true;
+    }
+    if (p.startsWith('/l/')) return true;
     const sp = new URLSearchParams((window.location.search || '').replace(/%26/gi, '&'));
     const z = (sp.get('zap') || sp.get('cel') || sp.get('celular') || '').replace(/\D/g, '');
-    return Boolean(sp.get('loja') || sp.get('nome') || sp.get('empresa') || sp.get('company') || z.length >= 8);
+    return (
+      !isPlaceholderVal(sp.get('loja')) ||
+      !isPlaceholderVal(sp.get('nome')) ||
+      !isPlaceholderVal(sp.get('empresa')) ||
+      !isPlaceholderVal(sp.get('company')) ||
+      z.length >= 8
+    );
   }, []);
+
+  const isCurrentStoreOwned = useMemo(
+    () => Boolean(currentCompany?.id && ownedCompanyIds.includes(currentCompany.id)),
+    [ownedCompanyIds, currentCompany?.id]
+  );
 
   const showCleanOnboarding = !hasRegisteredCompany && !isSharedStoreUrl && products.length === 0;
 
@@ -622,7 +645,7 @@ export const ClientStoreView: React.FC = () => {
   // Fetch latest products and ensure company padlock is securely locked on client store
   useEffect(() => {
     // SEGURANÇA: Ao entrar na Loja do Cliente, o cadeado deve estar SEMPRE fechado
-    if (isCompanyAreaUnlocked) {
+    if (isCompanyAreaUnlocked && activeTab === 'client-store' && !isCompanyPasswordModalOpen) {
       lockCompanyArea();
     }
     if (hasRegisteredCompany || isSharedStoreUrl) {
@@ -1074,32 +1097,32 @@ export const ClientStoreView: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5 flex items-center justify-between">
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5 flex items-center justify-between gap-2">
                     <span className="flex items-center gap-1.5">
                       <Phone className="w-3.5 h-3.5 text-emerald-600" />
                       <span>Seu Número de Celular / WhatsApp *</span>
                     </span>
                     {regPhone.replace(/\D/g, '').length >= 8 && (
-                      <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded">
-                        🔒 Protegido
+                      <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded font-mono">
+                        ✓ {formatPhoneQuick(regPhone)}
                       </span>
                     )}
                   </label>
                   <input
-                    type="password"
+                    type="tel"
                     inputMode="tel"
-                    autoComplete="off"
+                    autoComplete="tel"
                     required
-                    placeholder="****************"
+                    placeholder="(00) 00000-0000"
                     value={regPhone}
                     onChange={e => {
                       setRegPhone(e.target.value);
                       if (regError) setRegError('');
                     }}
-                    className="w-full px-3.5 py-3 bg-slate-50 border border-slate-300 focus:bg-white focus:border-emerald-600 rounded-xl text-sm font-mono font-bold text-slate-900 outline-none tracking-widest"
+                    className="w-full px-3.5 py-3 bg-slate-50 border border-slate-300 focus:bg-white focus:border-emerald-600 rounded-xl text-sm font-mono font-bold text-slate-900 outline-none tracking-wide"
                   />
                   <p className="text-[11px] text-slate-500 mt-1">
-                    🔒 Número oculto na tela por segurança. Usado para receber seus pedidos no WhatsApp.
+                    👁️ Número visível aqui no cadastro e na área restrita para você conferir se digitou certo (nunca exibido aos clientes).
                   </p>
                 </div>
 
@@ -1181,7 +1204,7 @@ export const ClientStoreView: React.FC = () => {
               <p className="text-xs text-slate-500 mt-1 max-w-xs mx-auto">
                 {search
                   ? 'Tente buscar por outro termo digitando no campo de pesquisa acima.'
-                  : hasRegisteredCompany && !isSharedStoreUrl
+                  : hasRegisteredCompany && (!isSharedStoreUrl || isCurrentStoreOwned)
                   ? 'Cadastre seus produtos agora para começar a vender e compartilhar seu link exclusivo.'
                   : 'Nenhum produto disponível nesta loja no momento.'}
               </p>
@@ -1195,7 +1218,7 @@ export const ClientStoreView: React.FC = () => {
                 </button>
               ) : (
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                  {hasRegisteredCompany && !isSharedStoreUrl && (
+                  {hasRegisteredCompany && (!isSharedStoreUrl || isCurrentStoreOwned) && (
                     <button
                       type="button"
                       onClick={() => {

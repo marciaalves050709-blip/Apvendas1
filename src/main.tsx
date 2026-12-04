@@ -3,7 +3,7 @@ import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
-import { CLIENT_APP_VERSION, CLIENT_CACHE_NAME } from './config/version';
+import { CLIENT_APP_VERSION, CLIENT_CACHE_NAME, isVersionNewer } from './config/version';
 
 // Automatic global migration and cache sanitization for existing and new users
 try {
@@ -214,8 +214,12 @@ if (typeof window !== 'undefined') {
         if (data && data.version) {
           const serverVer = String(data.version).replace(/^v/i, '').trim();
           const clientVer = String(CURRENT_SW_VERSION).replace(/^v/i, '').trim();
-          if (serverVer && clientVer && serverVer !== clientVer) {
+          if (isVersionNewer(serverVer, clientVer)) {
             window.dispatchEvent(new CustomEvent('app-update-available', { detail: { version: serverVer } }));
+            const isCompanySessionActive = (() => {
+              try { return sessionStorage.getItem('appvendas_company_unlocked') === 'true'; } catch { return false; }
+            })();
+            if (isCompanySessionActive) return;
             const reloadTsKey = `pwa_version_upgraded_ts_${serverVer}`;
             const lastUpgradeTs = Number(sessionStorage.getItem(reloadTsKey) || '0');
             if (!lastUpgradeTs || Date.now() - lastUpgradeTs > 15000) {
@@ -259,6 +263,9 @@ if (typeof window !== 'undefined') {
     const hadPreviousController = Boolean(navigator.serviceWorker.controller);
     navigator.serviceWorker.addEventListener('controllerchange', () => {
       if ((window as any).__is_reloading_app) return;
+      try {
+        if (sessionStorage.getItem('appvendas_company_unlocked') === 'true') return;
+      } catch {}
       if (hadPreviousController && !sessionStorage.getItem('pwa_controller_reloaded')) {
         sessionStorage.setItem('pwa_controller_reloaded', 'true');
         console.log('[PWA] Controller changed -> Refreshing once to load new version');
@@ -266,13 +273,16 @@ if (typeof window !== 'undefined') {
       }
     });
 
-    // Listen for activation messages from a newer Service Worker (ignore same version re-registration)
+    // Listen for activation messages from a newer Service Worker (ignore same or older version)
     navigator.serviceWorker.addEventListener('message', (event) => {
       if (event.data && event.data.type === 'SW_ACTIVATED') {
         const swVer = String(event.data.version || '').replace(/^v/i, '').trim();
         console.log('[PWA] Service worker active:', event.data.version);
-        if (swVer && swVer !== CURRENT_SW_VERSION) {
+        if (isVersionNewer(swVer, CURRENT_SW_VERSION)) {
           window.dispatchEvent(new CustomEvent('app-update-available', { detail: { version: swVer } }));
+          try {
+            if (sessionStorage.getItem('appvendas_company_unlocked') === 'true') return;
+          } catch {}
           const reloadTsKey = `pwa_version_upgraded_ts_${swVer}`;
           const lastUpgradeTs = Number(sessionStorage.getItem(reloadTsKey) || '0');
           if (!lastUpgradeTs || Date.now() - lastUpgradeTs > 15000) {

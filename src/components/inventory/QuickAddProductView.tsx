@@ -23,8 +23,10 @@ import {
   Camera,
   Download,
   Building2,
-  Lock
+  Lock,
+  Phone
 } from 'lucide-react';
+import { formatPhoneQuick } from '../../utils/shareHelper';
 
 const CATEGORIES: Category[] = [
   'Salão de Beleza',
@@ -72,7 +74,10 @@ export const QuickAddProductView: React.FC = () => {
     showToast, 
     setActiveTab,
     isCompanyAreaUnlocked,
-    openCompanyAreaUnlock
+    openCompanyAreaUnlock,
+    currentCompany,
+    paymentSettings,
+    activeSeller
   } = useApp();
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -236,9 +241,21 @@ export const QuickAddProductView: React.FC = () => {
               <h2 className="text-base sm:text-lg font-black tracking-tight">
                 Cadastrar Produtos & Fotos
               </h2>
-              <p className="text-xs text-slate-300">
-                Salão de beleza, padaria, pizzaria, restaurante, hamburgueria, mercadinho, maquiagem e mais
-              </p>
+              <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/30 text-emerald-200 text-[11px] font-bold">
+                  <Building2 className="w-3 h-3" />
+                  <span>{currentCompany?.name || 'Sua Loja'}</span>
+                </span>
+                {(activeSeller?.whatsapp || paymentSettings?.merchantWhatsapp || currentCompany?.phone) && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/10 border border-white/20 text-white text-[11px] font-mono font-bold">
+                    <Phone className="w-3 h-3 text-emerald-300" />
+                    <span>{formatPhoneQuick(activeSeller?.whatsapp || paymentSettings?.merchantWhatsapp || currentCompany?.phone)}</span>
+                  </span>
+                )}
+                <span className="text-[11px] text-slate-300 font-semibold">
+                  • {products.length} {products.length === 1 ? 'produto' : 'produtos'} exclusivos
+                </span>
+              </div>
             </div>
           </div>
 

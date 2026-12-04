@@ -32,10 +32,10 @@
     <script>
       // Automatic version check and auto-migration for installed apps and returning users
       (function() {
-        var APP_BUILD_VER = '77';
+        var APP_BUILD_VER = '88';
         try {
           var storedVer = localStorage.getItem('appvendas_client_build_ver');
-          if (storedVer && storedVer !== APP_BUILD_VER) {
+          if (storedVer && parseInt(storedVer, 10) > 0 && parseInt(storedVer, 10) < parseInt(APP_BUILD_VER, 10)) {
             console.log('[PWA] Stored version ' + storedVer + ' is older than ' + APP_BUILD_VER + '. Triggering auto-upgrade...');
             // Purge caches immediately
             if ('caches' in window) {
@@ -65,7 +65,7 @@
       window.__clearAppCacheAndReload = function(targetVer) {
         if (window.__is_reloading_app) return;
         window.__is_reloading_app = true;
-        var nextVer = (targetVer ? String(targetVer).replace(/^v/i, '').trim() : '') || '77';
+        var nextVer = (targetVer ? String(targetVer).replace(/^v/i, '').trim() : '') || '88';
 
         try {
           if (typeof window.__closeLiveSync === 'function') {
@@ -167,7 +167,7 @@
           var reloadUrl = new URL(window.location.href);
           reloadUrl.searchParams.set('app_ver', nextVer);
           reloadUrl.searchParams.set('atualizado', Date.now().toString());
-          return fetch(reloadUrl.toString(), { cache: 'reload', credentials: 'same-origin' }).catch(function() {});
+          return fetch(reloadUrl.toString(), { cache: 'no-store', credentials: 'same-origin' }).catch(function() {});
         }).then(function() {
           clearTimeout(safetyTimer);
           performReload(nextVer);

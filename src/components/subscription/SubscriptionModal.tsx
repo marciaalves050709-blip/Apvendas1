@@ -3,7 +3,15 @@ import { useApp, checkIsMasterPassword } from '../../context/AppContext';
 import { formatCurrency, generatePixPayload, generatePixE2EId, BANKS_LIST, sounds, SUBSCRIPTION_CONFIG } from '../../utils/pixHelper';
 import { PixRadarScanner } from './PixRadarScanner';
 import { AdminShareTestPanel } from './AdminShareTestPanel';
-import { getPublicShareOrigin } from '../../utils/shareHelper';
+import {
+  foldSearchText,
+  getPublicShareOrigin,
+  getPeerAIStudioOrigin,
+  phoneContainsQuery,
+  normalizePhoneDigits,
+  formatPhoneQuick,
+  classifyStorePaymentStatus
+} from '../../utils/shareHelper';
 import { 
   X, 
   Check, 
@@ -28,6 +36,7 @@ import {
   Edit3,
   UserPlus,
   Phone,
+  Search,
   Trash2,
   ExternalLink,
   Share2,
@@ -63,6 +72,10 @@ export const SubscriptionModal: React.FC = () => {
     addExtendedTrialClient,
     removeExtendedTrialClient,
     extendTrialForCurrentDevice,
+    setActiveTab,
+    isFirebaseAdmin,
+    signInFirebaseAdmin,
+    cloudStores,
     showToast
   } = useApp();
 
@@ -87,7 +100,70 @@ export const SubscriptionModal: React.FC = () => {
   const [newClientPhone, setNewClientPhone] = useState('');
   const [lastLiberatedClient, setLastLiberatedClient] = useState<ExtendedTrialClient | null>(null);
   const [copiedClientId, setCopiedClientId] = useState<string | null>(null);
-  const [showClientsList, setShowClientsList] = useState(true);
+  const [trialClientSearch, setTrialClientSearch] = useState('');
+  const [modalServerStores, setModalServerStores] = useState<any[]>([]);
+  const [modalServerExtended, setModalServerExtended] = useState<any[]>([]);
+  const [isSearchingModalServer, setIsSearchingModalServer] = useState(false);
+
+  useEffect(() => {
+    const q = trialClientSearch.trim();
+    const qDigits = q.replace(/\D/g, '');
+    const qFold = foldSearchText(q);
+    if (qFold.length < 2 && qDigits.length < 3) {
+      setModalServerStores([]);
+      setModalServerExtended([]);
+      setIsSearchingModalServer(false);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setIsSearchingModalServer(true);
+      try {
+        const peerOrigin = getPeerAIStudioOrigin();
+        const origins = peerOrigin ? ['', peerOrigin] : [''];
+        const results = await Promise.allSettled(
+          origins.map((orig) =>
+            fetch(`${orig}/api/admin/stores-search?q=${encodeURIComponent(q)}&t=${Date.now()}`, {
+              cache: 'no-store',
+              signal: AbortSignal.timeout(2500)
+            }).then((r) => (r.ok && (r.headers.get('content-type') || '').includes('application/json') ? r.json() : null))
+          )
+        );
+        if (cancelled) return;
+        const collectedStores: any[] = [];
+        const collectedExt: any[] = [];
+        const seenSlug = new Set<string>();
+        for (const r of results) {
+          if (r.status === 'fulfilled' && r.value) {
+            if (Array.isArray(r.value.stores)) {
+              for (const st of r.value.stores) {
+                const key = `${st.company?.id || ''}::${st.slug || ''}`;
+                if (!seenSlug.has(key)) {
+                  seenSlug.add(key);
+                  collectedStores.push(st);
+                }
+              }
+            }
+            if (Array.isArray(r.value.extendedClients)) {
+              collectedExt.push(...r.value.extendedClients);
+            }
+          }
+        }
+        setModalServerStores(collectedStores);
+        setModalServerExtended(collectedExt);
+      } catch {
+        // ignore offline
+      } finally {
+        if (!cancelled) setIsSearchingModalServer(false);
+      }
+    }, 200);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [trialClientSearch]);
 
   const handleLiberateClient = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -625,23 +701,148 @@ export const SubscriptionModal: React.FC = () => {
                   </div>
                 )}
 
-                {/* Histórico / Lista de Clientes com Teste Liberado */}
-                {extendedTrialClients.length > 0 && (
-                  <div className="space-y-2 pt-1 border-t border-indigo-800/60">
-                    <div className="flex items-center justify-between">
+                {/* Consulta por pesquisa (sem listagem automática de WhatsApps ou empresas) */}
+                <div className="space-y-2 pt-2 border-t border-indigo-800/60">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-indigo-300 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="search"
+                      inputMode="text"
+                      enterKeyHint="search"
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      value={trialClientSearch}
+                      onChange={(e) => setTrialClientSearch(e.target.value)}
+                      placeholder="Pesquisar empresa ou número por nome ou celular..."
+                      className="w-full pl-8 pr-20 py-1.5 bg-slate-950/70 border border-indigo-500/30 focus:border-indigo-400 rounded-xl text-xs text-white outline-none"
+                    />
+                    {isSearchingModalServer && (
+                      <span className="text-[10px] text-amber-300 font-bold absolute right-7 top-1/2 -translate-y-1/2 animate-pulse">
+                        ...
+                      </span>
+                    )}
+                    {trialClientSearch && (
                       <button
                         type="button"
-                        onClick={() => setShowClientsList(!showClientsList)}
-                        className="text-xs font-bold text-indigo-200 hover:text-white flex items-center gap-1.5 cursor-pointer"
+                        onClick={() => setTrialClientSearch('')}
+                        className="text-indigo-300 hover:text-white absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer"
                       >
-                        <span>Clientes Liberados no Sistema ({extendedTrialClients.length})</span>
-                        <span className="text-[10px] text-indigo-400">{showClientsList ? '▼ ocultar' : '▶ ver lista'}</span>
+                        <X className="w-3.5 h-3.5" />
                       </button>
-                    </div>
+                    )}
+                  </div>
 
-                    {showClientsList && (
-                      <div className="max-h-52 overflow-y-auto space-y-2 pr-1">
-                        {extendedTrialClients.map((client) => {
+                  {(() => {
+                    const q = trialClientSearch.trim();
+                    const qDigits = q.replace(/\D/g, '');
+                    const qFold = foldSearchText(q);
+                    if (qFold.length < 2 && qDigits.length < 3) return null;
+
+                    const extMap = new Map<string, ExtendedTrialClient>();
+                    for (const c of [...extendedTrialClients, ...modalServerExtended]) {
+                      if (!c) continue;
+                      const cName = String(c.clientName || c.name || 'Cliente');
+                      const cPhone = String(c.clientPhone || c.phone || '');
+                      const key = normalizePhoneDigits(cPhone) || foldSearchText(cName) || String(c.id || '');
+                      if (key && !extMap.has(key)) {
+                        extMap.set(key, { ...c, clientName: cName, clientPhone: cPhone });
+                      }
+                    }
+                    const matches = Array.from(extMap.values()).filter((c) => {
+                      const nameMatch = qFold.length >= 2 && foldSearchText(c.clientName).includes(qFold);
+                      const phoneMatch = qDigits.length >= 3 && phoneContainsQuery(c.clientPhone, qDigits);
+                      return nameMatch || phoneMatch;
+                    });
+
+                    const combinedStoreMap = new Map<string, any>();
+                    for (const st of [...cloudStores, ...modalServerStores]) {
+                      if (!st) continue;
+                      const key = `${st.company?.id || ''}::${st.slug || ''}`;
+                      if (!combinedStoreMap.has(key)) {
+                        combinedStoreMap.set(key, st);
+                      }
+                    }
+
+                    const storeMatches = Array.from(combinedStoreMap.values()).filter((st) => {
+                      const names = [st.company?.name, st.paymentSettings?.merchantName, st.company?.ownerName]
+                        .map(foldSearchText)
+                        .filter(Boolean);
+                      const nameMatch = qFold.length >= 2 && names.some((n) => n.includes(qFold));
+                      const phones = [
+                        ...(Array.isArray(st.registeredPhones) ? st.registeredPhones : []),
+                        st.company?.phone || '',
+                        st.paymentSettings?.merchantWhatsapp || ''
+                      ].filter(Boolean);
+                      const phoneMatch = qDigits.length >= 3 && phones.some((p) => phoneContainsQuery(p, qDigits));
+                      return nameMatch || phoneMatch;
+                    });
+
+                    if (matches.length === 0 && storeMatches.length === 0) {
+                      return (
+                        <div className="text-center py-2 space-y-1.5">
+                          <p className="text-[11px] text-indigo-300">
+                            {isSearchingModalServer
+                              ? `Buscando "${q}"...`
+                              : `Nenhum cadastro ou liberação encontrado para "${q}".`}
+                          </p>
+                          {!isFirebaseAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => void signInFirebaseAdmin()}
+                              className="px-3 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg text-[10px] font-black cursor-pointer"
+                            >
+                              Conectar Nuvem Google para ver cadastros do Instagram
+                            </button>
+                          )}
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="max-h-56 overflow-y-auto space-y-2 pr-1">
+                        {storeMatches.map((st) => {
+                          const cls = classifyStorePaymentStatus(st);
+                          const primaryPhone = st.registeredPhones?.[0] || st.company?.phone || st.paymentSettings?.merchantWhatsapp || '';
+                          const prodCount = Array.isArray(st.products) ? st.products.length : (st.productsCount || 0);
+                          return (
+                            <div
+                              key={`sub-store-${st.company?.id || st.slug}`}
+                              className="p-2.5 bg-indigo-950/70 border border-indigo-400/30 rounded-xl flex items-center justify-between gap-2 flex-wrap sm:flex-nowrap"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-black text-xs text-white truncate">{st.company?.name || st.slug}</span>
+                                  <span className={`text-[9px] px-1.5 py-0.2 rounded-full font-bold ${
+                                    cls.isUnpaid ? 'bg-rose-600/30 text-rose-200' : 'bg-emerald-600/30 text-emerald-300'
+                                  }`}>
+                                    {cls.shortLabel}
+                                  </span>
+                                  <span className="text-[9px] px-1.5 py-0.2 bg-slate-800 text-slate-200 rounded-full">
+                                    {prodCount} prod
+                                  </span>
+                                </div>
+                                {primaryPhone && (
+                                  <span className="text-[10px] text-cyan-300 font-mono block mt-0.5">
+                                    {formatPhoneQuick(primaryPhone) || primaryPhone}
+                                  </span>
+                                )}
+                              </div>
+                              {primaryPhone && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const created = addExtendedTrialClient(st.company?.name || st.slug, primaryPhone, 2);
+                                    setLastLiberatedClient(created);
+                                  }}
+                                  className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[10px] font-black cursor-pointer shrink-0"
+                                >
+                                  +2 Dias
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+
+                        {matches.map((client) => {
                           const isCopied = copiedClientId === client.id;
                           const expDate = new Date(client.expiresAt);
                           const isStillActive = expDate.getTime() > Date.now();
@@ -654,21 +855,18 @@ export const SubscriptionModal: React.FC = () => {
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-1.5 flex-wrap">
                                   <span className="font-black text-xs text-white truncate">{client.clientName}</span>
-                                  <span className="text-[10px] px-1.5 py-0.2 bg-emerald-500/20 text-emerald-300 rounded font-mono">
-                                    WhatsApp Oculto
-                                  </span>
                                   {isStillActive ? (
                                     <span className="text-[9px] px-1.5 py-0.2 bg-emerald-600/30 text-emerald-300 rounded-full font-bold">
                                       Ativo (+2d)
                                     </span>
                                   ) : (
-                                    <span className="text-[9px] px-1.5 py-0.2 bg-slate-700 text-slate-300 rounded-full">
-                                      Expirado
+                                    <span className="text-[9px] px-1.5 py-0.2 bg-rose-600/30 text-rose-200 rounded-full">
+                                      Expirado (2d)
                                     </span>
                                   )}
                                 </div>
-                                <span className="text-[10px] text-slate-400 block mt-0.5">
-                                  Liberado em: {new Date(client.extendedAt).toLocaleDateString('pt-BR')} • Válido até {expDate.toLocaleDateString('pt-BR')} {expDate.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
+                                <span className="text-[10px] text-slate-300 font-mono block mt-0.5">
+                                  {formatPhoneQuick(client.clientPhone) || client.clientPhone} • Válido até {expDate.toLocaleDateString('pt-BR')} {expDate.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
                                 </span>
                               </div>
 
@@ -704,13 +902,18 @@ export const SubscriptionModal: React.FC = () => {
                           );
                         })}
                       </div>
-                    )}
-                  </div>
-                )}
+                    );
+                  })()}
+                </div>
               </div>
 
               {/* Área de Teste da Administradora: Celular + Empresa + Link Compartilhar */}
-              <AdminShareTestPanel />
+              <AdminShareTestPanel
+                onStoreLoadedForTest={() => {
+                  setIsSubscriptionModalOpen(false);
+                  setActiveTab('company-costs');
+                }}
+              />
 
               {/* Botões de Ação da Administradora */}
               <div className="pt-2 flex items-center justify-between border-t border-amber-200/80 flex-wrap gap-2">

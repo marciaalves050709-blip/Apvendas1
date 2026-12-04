@@ -107,17 +107,29 @@ export interface CompanyPhoneEntry {
   isActive: boolean;
 }
 
+export function foldSearchText(val?: string): string {
+  return String(val || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function normalizePhoneDigits(phone?: string): string {
-  const digits = String(phone || '').replace(/\D/g, '');
+  let digits = String(phone || '').replace(/\D/g, '');
   if (!digits) return '';
   if (digits.startsWith('55') && digits.length >= 12) {
-    return digits.slice(2);
+    digits = digits.slice(2);
+  }
+  if (digits.startsWith('0') && digits.length >= 11) {
+    digits = digits.slice(1);
   }
   return digits;
 }
 
 export function toWhatsappDigits(phone?: string): string {
-  const digits = String(phone || '').replace(/\D/g, '');
+  const digits = normalizePhoneDigits(phone);
   if (!digits) return '';
   if (!digits.startsWith('55') && (digits.length === 10 || digits.length === 11)) {
     return `55${digits}`;
@@ -140,7 +152,28 @@ export function phonesMatch(a?: string, b?: string): boolean {
   const na = normalizePhoneDigits(a);
   const nb = normalizePhoneDigits(b);
   if (!na || !nb) return false;
-  return na === nb || (na.length >= 8 && nb.length >= 8 && (na.endsWith(nb) || nb.endsWith(na)));
+  if (na === nb) return true;
+  if (na.length >= 8 && nb.length >= 8) {
+    if (na.endsWith(nb) || nb.endsWith(na)) return true;
+    // Handle BR optional 9th digit difference when both have same 2-digit DDD + 8-digit subscriber number
+    if (na.length >= 10 && nb.length >= 10 && na.slice(0, 2) === nb.slice(0, 2) && na.slice(-8) === nb.slice(-8)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function phoneContainsQuery(phone?: string, query?: string): boolean {
+  const np = normalizePhoneDigits(phone);
+  const rawDigits = String(query || '').replace(/\D/g, '');
+  const nq = normalizePhoneDigits(query);
+  if (!np || (!nq && rawDigits.length < 3)) return false;
+  if (phonesMatch(np, nq || rawDigits)) return true;
+  if (nq.length >= 3 && np.includes(nq)) return true;
+  if (rawDigits.length >= 3 && np.includes(rawDigits)) return true;
+  // Also match local 8-digit tail when query has DDD + 8 digits without 9th digit
+  if (nq.length >= 8 && np.endsWith(nq.slice(-8))) return true;
+  return false;
 }
 
 export function collectCompanyPhones(
@@ -284,6 +317,135 @@ export function buildStoreShareUrl(
   return url.toString();
 }
 
+export interface StoreSubscriptionSnapshot {
+  isSubscribed?: boolean;
+  trialStartDate?: string;
+  trialDurationDays?: number;
+  subscriptionExpiresAt?: string;
+  planName?: string;
+  activatedAt?: string;
+  lastPaymentRef?: string;
+  isTestBlockMode?: boolean;
+}
+
+export type StorePaymentStatusKey =
+  | 'ADMIN'
+  | 'PAID'
+  | 'TRIAL_ACTIVE'
+  | 'TRIAL_EXPIRED_UNPAID'
+  | 'OVERDUE_UNPAID';
+
+export interface StorePaymentClassification {
+  statusKey: StorePaymentStatusKey;
+  label: string;
+  shortLabel: string;
+  isUnpaid: boolean;
+  isTrialExpired: boolean;
+  isInTrial: boolean;
+  hoursRemaining: number;
+  daysElapsed: number;
+  trialDurationDays: number;
+}
+
+export function classifyStorePaymentStatus(store: {
+  id?: string;
+  slug?: string;
+  company?: { id?: string; createdAt?: string };
+  updatedAt?: string | null;
+  subscriptionStatus?: StoreSubscriptionSnapshot | null;
+}): StorePaymentClassification {
+  const normSlug = normalizeStoreSlugShared(store?.slug || '');
+  const compId = String(store?.company?.id || store?.id || '').trim();
+  const sub = store?.subscriptionStatus || null;
+  const isRootAdminStore =
+    compId === 'empresa_principal' ||
+    normSlug === 'maquiagemtop';
+
+  if (isRootAdminStore) {
+    return {
+      statusKey: 'ADMIN',
+      label: 'Administradora • Acesso Vitalício',
+      shortLabel: 'Admin Vitalício',
+      isUnpaid: false,
+      isTrialExpired: false,
+      isInTrial: false,
+      hoursRemaining: 99999,
+      daysElapsed: 0,
+      trialDurationDays: 2
+    };
+  }
+
+  const isMasterRef = Boolean(
+    sub?.lastPaymentRef?.includes('MASTER-ADMIN') ||
+    (sub?.subscriptionExpiresAt && new Date(sub.subscriptionExpiresAt).getFullYear() > 2090)
+  );
+
+  if (sub?.isSubscribed && !isMasterRef) {
+    const expMs = sub.subscriptionExpiresAt ? new Date(sub.subscriptionExpiresAt).getTime() : 0;
+    if (expMs > 0 && Date.now() > expMs) {
+      return {
+        statusKey: 'OVERDUE_UNPAID',
+        label: 'Vencido • Não Pagou Dia 05',
+        shortLabel: 'Vencido (Não Pagou)',
+        isUnpaid: true,
+        isTrialExpired: true,
+        isInTrial: false,
+        hoursRemaining: 0,
+        daysElapsed: 30,
+        trialDurationDays: sub.trialDurationDays || 2
+      };
+    }
+    return {
+      statusKey: 'PAID',
+      label: 'Pago • Assinatura Ativa',
+      shortLabel: 'Pago',
+      isUnpaid: false,
+      isTrialExpired: false,
+      isInTrial: false,
+      hoursRemaining: 720,
+      daysElapsed: 0,
+      trialDurationDays: sub.trialDurationDays || 2
+    };
+  }
+
+  const durationDays = sub?.trialDurationDays && sub.trialDurationDays > 0 ? sub.trialDurationDays : 2;
+  const startRaw = sub?.trialStartDate || store?.company?.createdAt || store?.updatedAt;
+  const parsedStart = startRaw ? new Date(startRaw).getTime() : Date.now();
+  const startMs = Number.isFinite(parsedStart) && parsedStart > 0 ? parsedStart : Date.now();
+  const nowMs = Date.now();
+  const elapsedMs = Math.max(0, nowMs - startMs);
+  const daysElapsed = Math.floor(elapsedMs / (24 * 60 * 60 * 1000));
+  const trialEndMs = startMs + durationDays * 24 * 60 * 60 * 1000;
+  const msRemaining = Math.max(0, trialEndMs - nowMs);
+  const hoursRemaining = Math.ceil(msRemaining / (60 * 60 * 1000));
+
+  if (sub?.isTestBlockMode || sub?.trialDurationDays === 0 || msRemaining <= 0) {
+    return {
+      statusKey: 'TRIAL_EXPIRED_UNPAID',
+      label: `Não Pagou • Teste ${durationDays} Dias Vencido`,
+      shortLabel: 'Não Pagou (2d Vencido)',
+      isUnpaid: true,
+      isTrialExpired: true,
+      isInTrial: false,
+      hoursRemaining: 0,
+      daysElapsed,
+      trialDurationDays: durationDays
+    };
+  }
+
+  return {
+    statusKey: 'TRIAL_ACTIVE',
+    label: `Não Pagou • Em Teste (${hoursRemaining}h restantes)`,
+    shortLabel: `Não Pagou (Teste ${hoursRemaining}h)`,
+    isUnpaid: true,
+    isTrialExpired: false,
+    isInTrial: true,
+    hoursRemaining,
+    daysElapsed,
+    trialDurationDays: durationDays
+  };
+}
+
 /**
  * Syncs the store catalog and payment data to the backend /api/stores/:slug.
  * Allows any device or customer to open the clean ?loja=nome or /loja/nome link and see all products.
@@ -293,7 +455,17 @@ export async function syncStoreToServer(
   paymentSettings?: PaymentSettings,
   activeSeller?: SellerProfile,
   products?: Product[],
-  forceClearOrOpts?: boolean | { forceClear?: boolean; setAsActive?: boolean; isRename?: boolean; isNewRegistration?: boolean; companyPassword?: string; keepalive?: boolean; onResolvedSlug?: (slug: string) => void }
+  forceClearOrOpts?: boolean | {
+    forceClear?: boolean;
+    setAsActive?: boolean;
+    isRename?: boolean;
+    isNewRegistration?: boolean;
+    companyPassword?: string;
+    hasPassword?: boolean;
+    keepalive?: boolean;
+    subscriptionStatus?: StoreSubscriptionSnapshot;
+    onResolvedSlug?: (slug: string) => void;
+  }
 ): Promise<boolean> {
   try {
     const opts = typeof forceClearOrOpts === 'object' && forceClearOrOpts !== null
@@ -304,6 +476,52 @@ export async function syncStoreToServer(
       ? normalizeStoreSlugShared(rawStoreName)
       : normalizeStoreSlugShared(company?.slug || rawStoreName);
 
+    let effectiveSubStatus: StoreSubscriptionSnapshot | undefined = opts.subscriptionStatus;
+    if (!effectiveSubStatus && typeof window !== 'undefined') {
+      try {
+        const isDeviceAdmin =
+          localStorage.getItem('appvendas_is_admin') === 'true' ||
+          sessionStorage.getItem('appvendas_admin_session') === 'active';
+        const isTestBlock = localStorage.getItem('appvendas_test_block_active') === 'true';
+        const perTenantRaw = company?.id
+          ? localStorage.getItem(`appvendas_company_${company.id}_subscription`)
+          : null;
+        const rawSub = perTenantRaw || localStorage.getItem('descart_clean_subscription_v1');
+        if (rawSub) {
+          const parsedSub = JSON.parse(rawSub);
+          const isMasterPayload = Boolean(
+            parsedSub?.lastPaymentRef?.includes('MASTER-ADMIN') ||
+            (parsedSub?.subscriptionExpiresAt && new Date(parsedSub.subscriptionExpiresAt).getFullYear() > 2090)
+          );
+          const isTargetRootAdmin =
+            company?.id === 'empresa_principal' ||
+            storeSlug === 'maquiagemtop';
+          // Never overwrite a client store with Master Admin's lifetime subscription
+          if (perTenantRaw || isTargetRootAdmin || (!isDeviceAdmin && !isMasterPayload)) {
+            effectiveSubStatus = {
+              isSubscribed: Boolean(parsedSub?.isSubscribed),
+              trialStartDate: parsedSub?.trialStartDate,
+              trialDurationDays: parsedSub?.trialDurationDays ?? 2,
+              subscriptionExpiresAt: parsedSub?.subscriptionExpiresAt,
+              planName: parsedSub?.planName,
+              activatedAt: parsedSub?.activatedAt,
+              lastPaymentRef: parsedSub?.lastPaymentRef,
+              isTestBlockMode: isTestBlock
+            };
+          }
+        }
+      } catch {}
+    }
+
+    const hasCustomPassword = Boolean(
+      opts.hasPassword ||
+      (opts.companyPassword && opts.companyPassword.trim().length >= 4) ||
+      (typeof window !== 'undefined' &&
+        company?.id &&
+        (localStorage.getItem(`tenant_${company.id}_company_has_custom_password`) === 'true' ||
+          Boolean(localStorage.getItem(`tenant_${company.id}_company_password`))))
+    );
+
     const registeredPhones = collectCompanyPhones(company, paymentSettings, activeSeller).map(e => e.phone);
     const publicStoreSnapshot = {
       slug: storeSlug,
@@ -313,6 +531,7 @@ export async function syncStoreToServer(
       activeSeller,
       products: products || [],
       registeredPhones,
+      ...(effectiveSubStatus ? { subscriptionStatus: effectiveSubStatus } : {}),
       updatedAt: new Date().toISOString()
     };
 
@@ -334,56 +553,98 @@ export async function syncStoreToServer(
       } catch {}
     }
 
-    const payload = JSON.stringify({
-      company: publicStoreSnapshot.company,
-      paymentSettings,
-      activeSeller,
-      products: products || [],
-      registeredPhones,
-      forceClear: Boolean(opts.forceClear),
-      ...(opts.setAsActive !== undefined ? { setAsActive: opts.setAsActive } : {}),
-      ...(opts.isRename ? { isRename: true } : {}),
-      ...(opts.isNewRegistration ? { isNewRegistration: true } : {}),
-      ...(opts.companyPassword && opts.companyPassword.trim().length >= 4 ? { companyPassword: opts.companyPassword.trim() } : {})
-    });
+    // Automatic cloud persistence via Firebase Firestore (works on Instagram WebViews, apvendas1.com.br, Android/iPhone, & preview)
+    const firestorePromise = import('../services/firestoreStores')
+      .then(({ syncStoreToFirestore }) =>
+        syncStoreToFirestore(company, paymentSettings, activeSeller, products, {
+          subscriptionStatus: effectiveSubStatus,
+          hasPassword: hasCustomPassword
+        })
+      )
+      .catch(() => ({ ok: false, storeId: '', publicSlug: storeSlug }));
 
-    const canKeepalive = Boolean(opts.keepalive && payload.length < 60000);
-    const res = await fetch(`/api/stores/${encodeURIComponent(storeSlug)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: payload,
-      ...(canKeepalive ? { keepalive: true } : {})
-    });
-
+    let isJsonSuccess = false;
     let resolvedSlug = storeSlug;
-    const contentType = res.headers.get('content-type') || '';
-    if (res.ok && contentType.includes('application/json')) {
+
+    if (!isStaticPublicHost()) {
+      const payload = JSON.stringify({
+        company: publicStoreSnapshot.company,
+        paymentSettings,
+        activeSeller,
+        products: products || [],
+        registeredPhones,
+        forceClear: Boolean(opts.forceClear),
+        ...(effectiveSubStatus ? { subscriptionStatus: effectiveSubStatus } : {}),
+        ...(opts.setAsActive !== undefined ? { setAsActive: opts.setAsActive } : {}),
+        ...(opts.isRename ? { isRename: true } : {}),
+        ...(opts.isNewRegistration ? { isNewRegistration: true } : {}),
+        ...(opts.companyPassword && opts.companyPassword.trim().length >= 4 ? { companyPassword: opts.companyPassword.trim() } : {})
+      });
+
+      const canKeepalive = Boolean(opts.keepalive && payload.length < 60000);
       try {
-        const json = await res.json();
-        if (json?.slug && typeof json.slug === 'string') {
-          resolvedSlug = json.slug;
-          if (opts.onResolvedSlug) {
-            opts.onResolvedSlug(json.slug);
+        const res = await fetch(`/api/stores/${encodeURIComponent(storeSlug)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+          ...(canKeepalive ? { keepalive: true } : {})
+        });
+
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          try {
+            const json = await res.json();
+            if (json?.success !== false) {
+              isJsonSuccess = true;
+            }
+            if (json?.slug && typeof json.slug === 'string') {
+              resolvedSlug = json.slug;
+              if (opts.onResolvedSlug) {
+                opts.onResolvedSlug(json.slug);
+              }
+            }
+          } catch {
+            isJsonSuccess = false;
           }
         }
-      } catch {}
+
+        // If running inside AI Studio dev/preview container, mirror catalog to peer container in background
+        const peerOrigin = getPeerAIStudioOrigin();
+        if (peerOrigin && isJsonSuccess) {
+          fetch(`${peerOrigin}/api/stores/${encodeURIComponent(resolvedSlug)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payload
+          }).catch(() => {});
+        }
+      } catch {
+        // Fallback to Firestore promise below
+      }
     }
 
-    // If running inside AI Studio dev container, mirror catalog to shared preview container in background
-    if (typeof window !== 'undefined' && window.location.origin.includes('ais-dev-')) {
-      const preOrigin = window.location.origin.replace('ais-dev-', 'ais-pre-');
-      fetch(`${preOrigin}/api/stores/${encodeURIComponent(resolvedSlug)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: payload
-      }).catch(() => {});
+    const fsResult = await firestorePromise;
+    if (!isJsonSuccess && fsResult?.ok && fsResult.publicSlug && opts.onResolvedSlug) {
+      opts.onResolvedSlug(fsResult.publicSlug);
     }
 
-    return res.ok;
+    return isJsonSuccess || Boolean(fsResult?.ok);
   } catch (err) {
     console.warn('[SyncStore] Offline or sync skipped:', err);
     return false;
   }
+}
+
+export function getPeerAIStudioOrigin(): string | null {
+  if (typeof window === 'undefined' || !window.location?.origin) return null;
+  const origin = window.location.origin;
+  if (origin.includes('ais-dev-')) return origin.replace('ais-dev-', 'ais-pre-');
+  if (origin.includes('ais-pre-')) return origin.replace('ais-pre-', 'ais-dev-');
+  return null;
+}
+
+export function isStaticPublicHost(): boolean {
+  if (typeof window === 'undefined' || !window.location?.hostname) return false;
+  return window.location.hostname.toLowerCase().includes('apvendas1.com.br');
 }
 
 /**
@@ -464,26 +725,21 @@ export async function shortenUrl(
     } catch {}
   }
 
-  const cleanSlug = resolvedName
-    ? resolvedName
+  const slugSource = (extraData?.company?.slug || resolvedName || '').trim();
+
+  const cleanSlug = slugSource
+    ? slugSource
         .toLowerCase()
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
         .replace(/[^a-z0-9]/g, '_')
         .replace(/_+/g, '_')
         .replace(/^_+|_+$/g, '')
-        .slice(0, 30)
+        .slice(0, 48)
     : 'loja';
 
-  const urlSlug = resolvedName
-    ? resolvedName
-        .toLowerCase()
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .replace(/[^a-z0-9]/g, '-')
-        .replace(/-+/g, '-')
-        .replace(/^-|-$/g, '')
-        .slice(0, 48)
+  const urlSlug = slugSource
+    ? normalizeStoreSlugShared(slugSource).slice(0, 48)
     : 'loja';
 
   const origin = getPublicShareOrigin();

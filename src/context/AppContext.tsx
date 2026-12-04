@@ -31,8 +31,25 @@ import {
   INITIAL_SHIFT,
   DEMO_PRODUCTS
 } from '../data/mockDisposables';
-import { syncStoreToServer } from '../utils/shareHelper';
-import { CLIENT_APP_VERSION } from '../config/version';
+import { syncStoreToServer, StoreSubscriptionSnapshot, getPeerAIStudioOrigin } from '../utils/shareHelper';
+import { CLIENT_APP_VERSION, isVersionNewer } from '../config/version';
+import {
+  subscribeToAuthState,
+  isAuthenticatedAdmin,
+  signInAdminWithGoogle,
+  signOutAdmin,
+  ADMIN_EMAIL
+} from '../firebase';
+import {
+  FirestoreStoreRecord,
+  fetchPublicCatalogFromFirestore,
+  subscribeAllFirestoreStores,
+  upsertExtendedTrialToFirestore,
+  deleteExtendedTrialFromFirestore,
+  subscribeExtendedTrialsFromFirestore,
+  lookupTrialClaimByPhoneFromFirestore,
+  syncStoreToFirestore
+} from '../services/firestoreStores';
 
 interface Toast {
   id: string;
@@ -167,13 +184,23 @@ interface AppContextType {
   removeExtendedTrialClient: (id: string) => void;
   extendTrialForCurrentDevice: (days?: number, clientName?: string, clientPhone?: string) => void;
   checkAndApplyClientTrialExtension: (nameOrPhone: string) => boolean;
+  checkAndApplyClientTrialExtensionAsync: (nameOrPhone: string) => Promise<boolean>;
+
+  // Firebase Cloud Admin Auth & Real-Time Store Registry
+  isFirebaseAdmin: boolean;
+  firebaseAdminEmail: string | null;
+  signInFirebaseAdmin: () => Promise<boolean>;
+  signOutFirebaseAdmin: () => Promise<void>;
+  cloudStores: FirestoreStoreRecord[];
 
   // Multi-Company & Infinite Users Workspaces
   companyName: string;
   setCompanyName: (name: string) => void;
   currentCompany: CompanyAccount;
   companies: CompanyAccount[];
+  ownedCompanyIds: string[];
   hasRegisteredCompany: boolean;
+  startFreshNewStore: () => void;
   registerMerchantWorkspace: (data: {
     companyName: string;
     phone: string;
@@ -181,8 +208,15 @@ interface AppContextType {
     ownerName?: string;
     logoEmoji?: string;
   }) => CompanyAccount;
-  createCompany: (companyData: { name: string; ownerName?: string; phone?: string; category?: string; logoEmoji?: string; password?: string }) => CompanyAccount;
+  createCompany: (companyData: { name: string; ownerName?: string; phone?: string; category?: string; logoEmoji?: string; password?: string; subscriptionOverride?: StoreSubscriptionSnapshot }) => CompanyAccount;
   switchCompany: (companyId: string) => void;
+  loadCatalogStoreForAdminTest: (payload: {
+    company: CompanyAccount;
+    paymentSettings?: Partial<PaymentSettings>;
+    activeSeller?: SellerProfile | null;
+    products: Product[];
+    subscriptionStatus?: StoreSubscriptionSnapshot | null;
+  }) => void;
   updateCurrentCompany: (data: Partial<CompanyAccount>) => void;
   deleteCompany: (companyId: string) => boolean;
   isCompanyModalOpen: boolean;
@@ -238,7 +272,9 @@ const DEFAULT_COMPANY_ID = 'empresa_principal';
 const STORAGE_COMPANIES_KEY = 'appvendas_companies_list_v1';
 const STORAGE_ACTIVE_COMPANY_KEY = 'appvendas_active_company_id_v1';
 const STORAGE_COMPANY_REGISTERED_KEY = 'appvendas_company_registered_v1';
+const STORAGE_OWNED_COMPANY_IDS_KEY = 'appvendas_owned_company_ids_v1';
 const STORAGE_EXTENDED_TRIAL_CLIENTS_KEY = 'appvendas_extended_trial_clients_v1';
+const STORAGE_UNLOCKED_TAB_KEY = 'appvendas_unlocked_tab';
 
 export const getTenantKey = (baseKey: string, companyId: string) => {
   return `tenant_${companyId}_${baseKey}`;
@@ -246,7 +282,23 @@ export const getTenantKey = (baseKey: string, companyId: string) => {
 
 const isPlaceholderCompanyName = (name?: string): boolean => {
   const lower = (name || '').trim().toLowerCase();
-  return !lower || lower === 'minha loja' || lower === 'minha empresa' || lower === 'appvendas' || lower === 'app vendas' || lower === 'loja';
+  return (
+    !lower ||
+    lower === 'minha loja' ||
+    lower === 'minha-loja' ||
+    lower === 'minha empresa' ||
+    lower === 'minha-empresa' ||
+    lower === 'appvendas' ||
+    lower === 'app vendas' ||
+    lower === 'app-vendas' ||
+    lower === 'loja' ||
+    lower === 'store' ||
+    lower === 'principal' ||
+    lower === 'empresa_principal' ||
+    lower === 'empresa-principal' ||
+    lower === 'latest' ||
+    lower === '_latest'
+  );
 };
 
 const readCompanyPasswordLocal = (compId: string): { password: string; hasCustom: boolean } => {
@@ -429,14 +481,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }
 
-  const rawUrlStore = initialUrlParams?.get('loja') || 
-                      initialUrlParams?.get('nome') ||
-                      initialUrlParams?.get('empresa') || 
-                      initialUrlParams?.get('company') || 
-                      initialUrlParams?.get('companyId') ||
-                      ssrInitialStore?.company?.name ||
-                      ssrInitialStore?.slug ||
-                      pathLojaName;
+  const rawUrlStoreRaw =
+    initialUrlParams?.get('loja') ||
+    initialUrlParams?.get('nome') ||
+    initialUrlParams?.get('empresa') ||
+    initialUrlParams?.get('company') ||
+    initialUrlParams?.get('companyId') ||
+    (!ssrInitialStore?.isPlaceholder ? (ssrInitialStore?.company?.name || ssrInitialStore?.slug) : '') ||
+    pathLojaName;
+
+  const rawUrlStore = isPlaceholderCompanyName(rawUrlStoreRaw) && !pathShortCode ? '' : rawUrlStoreRaw;
+  const initialUrlZapCheck = (initialUrlParams?.get('zap') || initialUrlParams?.get('cel') || initialUrlParams?.get('celular') || '').replace(/\D/g, '');
+  const isExplicitStoreUrl = Boolean(rawUrlStore || pathShortCode || initialUrlZapCheck.length >= 8);
 
   const initialCompanyFromUrl = rawUrlStore;
   const initialTabFromUrl = initialUrlParams?.get('tab') as ActiveTab | null;
@@ -452,6 +508,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   });
   const hasMerchantMutationRef = useRef<boolean>(false);
   const lastSyncedSignatureRef = useRef<string>('');
+  const registrationPendingRef = useRef<{ companyId: string; timestamp: number } | null>(null);
 
   const COMPANY_RESTRICTED_TABS: ActiveTab[] = [
     'pos',
@@ -472,8 +529,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (initialTabFromUrl && (initialTabFromUrl === 'client-store' || isUnlockedInitial || !COMPANY_RESTRICTED_TABS.includes(initialTabFromUrl))) {
       return initialTabFromUrl;
     }
+    if (isUnlockedInitial && !isExplicitStoreUrl) {
+      try {
+        const savedUnlockedTab = sessionStorage.getItem(STORAGE_UNLOCKED_TAB_KEY) as ActiveTab | null;
+        if (savedUnlockedTab && COMPANY_RESTRICTED_TABS.includes(savedUnlockedTab)) {
+          return savedUnlockedTab;
+        }
+      } catch {}
+    }
     return 'client-store';
   });
+  const activeTabRef = useRef<ActiveTab>(activeTabState);
+  activeTabRef.current = activeTabState;
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<Category | 'ALL'>('ALL');
   const [isCompanyModalOpen, setIsCompanyModalOpen] = useState(false);
@@ -539,36 +606,81 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, []);
 
-  // Track whether this device has explicitly registered/owns a company (or opened a shared store URL)
+  // Explicit merchant-owned company IDs on THIS device/browser (visiting another merchant's shared link NEVER grants ownership)
+  const initialOwnedCompanyIds: string[] = (() => {
+    try {
+      const rawOwned = localStorage.getItem(STORAGE_OWNED_COMPANY_IDS_KEY);
+      if (rawOwned !== null) {
+        const parsed = JSON.parse(rawOwned);
+        if (Array.isArray(parsed)) {
+          return Array.from(new Set(parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)));
+        }
+      }
+      // Legacy migration ONLY when device explicitly registered (never from visiting someone else's URL)
+      if (localStorage.getItem(STORAGE_COMPANY_REGISTERED_KEY) === 'true') {
+        const savedActive = localStorage.getItem(STORAGE_ACTIVE_COMPANY_KEY);
+        const savedCompaniesRaw = localStorage.getItem(STORAGE_COMPANIES_KEY);
+        const ids: string[] = [];
+        if (savedCompaniesRaw) {
+          const parsed = JSON.parse(savedCompaniesRaw);
+          if (Array.isArray(parsed)) {
+            for (const c of parsed) {
+              if (c?.id && !isPlaceholderCompanyName(c?.name)) {
+                ids.push(c.id);
+              }
+            }
+          }
+        }
+        if (savedActive && !ids.includes(savedActive) && savedActive !== DEFAULT_COMPANY_ID) {
+          ids.push(savedActive);
+        }
+        if (ids.length > 0) {
+          localStorage.setItem(STORAGE_OWNED_COMPANY_IDS_KEY, JSON.stringify(ids));
+          return ids;
+        }
+      }
+    } catch {}
+    return [];
+  })();
+
+  const [ownedCompanyIds, setOwnedCompanyIds] = useState<string[]>(initialOwnedCompanyIds);
+  const ownedCompanyIdsRef = useRef<string[]>(initialOwnedCompanyIds);
+  useEffect(() => {
+    ownedCompanyIdsRef.current = ownedCompanyIds;
+    try {
+      localStorage.setItem(STORAGE_OWNED_COMPANY_IDS_KEY, JSON.stringify(ownedCompanyIds));
+    } catch {}
+  }, [ownedCompanyIds]);
+
+  const markCompanyAsOwned = (compId?: string, allowDefaultIfNamed = false) => {
+    const clean = (compId || '').trim();
+    if (!clean) return;
+    if (clean === DEFAULT_COMPANY_ID && !allowDefaultIfNamed) return;
+    if (!ownedCompanyIdsRef.current.includes(clean)) {
+      const next = [...ownedCompanyIdsRef.current, clean];
+      ownedCompanyIdsRef.current = next;
+      setOwnedCompanyIds(next);
+      try { localStorage.setItem(STORAGE_OWNED_COMPANY_IDS_KEY, JSON.stringify(next)); } catch {}
+    }
+    hasRegisteredCompanyRef.current = true;
+    setHasRegisteredCompany(true);
+    try { localStorage.setItem(STORAGE_COMPANY_REGISTERED_KEY, 'true'); } catch {}
+  };
+
+  // True ONLY if this browser/device has registered/unlocked its OWN company (shared store visits do NOT trigger this on /)
   const initialHasRegisteredCompany = (() => {
-    if (rawUrlStore || pathShortCode) return true;
-    const urlPhoneCheck = (initialUrlParams?.get('zap') || initialUrlParams?.get('cel') || initialUrlParams?.get('celular') || '').replace(/\D/g, '');
-    if (urlPhoneCheck.length >= 8) return true;
     try {
       const adminParam = initialUrlParams?.get('admin')?.toLowerCase() || initialUrlParams?.get('chave')?.toLowerCase() || initialUrlParams?.get('key')?.toLowerCase();
       if (adminParam === 'marcia2026' || adminParam === '0507') return true;
-      if (localStorage.getItem(STORAGE_COMPANY_REGISTERED_KEY) === 'true') return true;
       if (localStorage.getItem('appvendas_is_admin') === 'true') return true;
-      const savedCompaniesRaw = localStorage.getItem(STORAGE_COMPANIES_KEY);
-      if (savedCompaniesRaw) {
-        const parsed = JSON.parse(savedCompaniesRaw);
-        if (Array.isArray(parsed) && parsed.some((c: any) => !isPlaceholderCompanyName(c?.name) || (c?.phone && String(c.phone).replace(/\D/g, '').length >= 8))) {
-          return true;
-        }
-      }
-      const legacySettingsRaw = localStorage.getItem(STORAGE_KEYS.PAYMENT_SETTINGS);
-      if (legacySettingsRaw) {
-        const ps = JSON.parse(legacySettingsRaw);
-        if (!isPlaceholderCompanyName(ps?.merchantName) || (ps?.merchantWhatsapp && String(ps.merchantWhatsapp).replace(/\D/g, '').length >= 8)) {
-          return true;
-        }
-      }
-      const savedActive = localStorage.getItem(STORAGE_ACTIVE_COMPANY_KEY) || DEFAULT_COMPANY_ID;
-      const tenantProductsRaw = localStorage.getItem(getTenantKey('products', savedActive));
-      if (tenantProductsRaw) {
-        const tp = JSON.parse(tenantProductsRaw);
-        if (Array.isArray(tp) && tp.length > 0 && savedActive !== DEFAULT_COMPANY_ID) {
-          return true;
+      if (initialOwnedCompanyIds.length > 0) return true;
+      if (localStorage.getItem(STORAGE_COMPANY_REGISTERED_KEY) === 'true') {
+        const savedCompaniesRaw = localStorage.getItem(STORAGE_COMPANIES_KEY);
+        if (savedCompaniesRaw) {
+          const parsed = JSON.parse(savedCompaniesRaw);
+          if (Array.isArray(parsed) && parsed.some((c: any) => !isPlaceholderCompanyName(c?.name) || (c?.phone && String(c.phone).replace(/\D/g, '').length >= 8))) {
+            return true;
+          }
         }
       }
     } catch {}
@@ -589,10 +701,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return false;
     }
   });
+  const isCompanyAreaUnlockedRef = useRef<boolean>(isCompanyAreaUnlocked);
+  isCompanyAreaUnlockedRef.current = isCompanyAreaUnlocked;
 
   const initialActiveIdHint = (() => {
     try {
-      return initialUrlParams?.get('id') || initialUrlParams?.get('empresa') || localStorage.getItem(STORAGE_ACTIVE_COMPANY_KEY) || DEFAULT_COMPANY_ID;
+      if (isExplicitStoreUrl) {
+        return initialUrlParams?.get('id') || initialUrlParams?.get('empresa') || (!ssrInitialStore?.isPlaceholder ? ssrInitialStore?.company?.id : '') || DEFAULT_COMPANY_ID;
+      }
+      if (!initialHasRegisteredCompany) return DEFAULT_COMPANY_ID;
+      return localStorage.getItem(STORAGE_ACTIVE_COMPANY_KEY) || DEFAULT_COMPANY_ID;
     } catch {
       return DEFAULT_COMPANY_ID;
     }
@@ -604,7 +722,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const hasCustomCompanyPassword = localHasCustomPassword || serverHasPassword;
 
   const [isCompanyPasswordModalOpen, setIsCompanyPasswordModalOpen] = useState(false);
+  const isCompanyPasswordModalOpenRef = useRef<boolean>(isCompanyPasswordModalOpen);
+  isCompanyPasswordModalOpenRef.current = isCompanyPasswordModalOpen;
   const [targetTabAfterUnlock, setTargetTabAfterUnlock] = useState<ActiveTab | null>(null);
+  const targetTabAfterUnlockRef = useRef<ActiveTab | null>(null);
 
   const setCompanyPassword = (pass: string) => {
     const clean = pass.trim();
@@ -627,15 +748,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const openCompanyAreaUnlock = (redirectTab?: ActiveTab) => {
-    setTargetTabAfterUnlock(redirectTab || 'company-costs');
+    const destination = redirectTab || 'company-costs';
+    targetTabAfterUnlockRef.current = destination;
+    setTargetTabAfterUnlock(destination);
     setIsCompanyPasswordModalOpen(true);
   };
 
   const applyUnlockSuccess = (isMaster: boolean, skipModalClose = false) => {
+    isCompanyAreaUnlockedRef.current = true;
     setIsCompanyAreaUnlocked(true);
     try {
       sessionStorage.setItem('appvendas_company_unlocked', 'true');
     } catch {}
+    // Unlocking this store's password on e.g. an iPhone Home Screen Web Clip binds ownership locally on this device container
+    const liveComp = currentCompanyRef.current;
+    if (liveComp && liveComp.id && !isPlaceholderCompanyName(liveComp.name)) {
+      markCompanyAsOwned(liveComp.id, true);
+      setCompanies(prev => {
+        const exists = prev.some(c => c.id === liveComp.id);
+        const nextOwned = (exists ? prev : [...prev, liveComp]).filter(c => ownedCompanyIdsRef.current.includes(c.id));
+        try { localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(nextOwned)); } catch {}
+        return exists ? prev : [...prev, liveComp];
+      });
+      try { localStorage.setItem(STORAGE_ACTIVE_COMPANY_KEY, liveComp.id); } catch {}
+    }
     if (isMaster) {
       setIsAdmin(true);
       try {
@@ -645,9 +781,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     if (!skipModalClose) {
       setIsCompanyPasswordModalOpen(false);
-      if (targetTabAfterUnlock) {
-        setActiveTabState(targetTabAfterUnlock);
-        setTargetTabAfterUnlock(null);
+      const resolvedTarget: ActiveTab | null =
+        targetTabAfterUnlockRef.current ||
+        targetTabAfterUnlock ||
+        (activeTabRef.current === 'client-store' ? 'company-costs' : null);
+      targetTabAfterUnlockRef.current = null;
+      setTargetTabAfterUnlock(null);
+      if (resolvedTarget) {
+        activeTabRef.current = resolvedTarget;
+        try {
+          if (COMPANY_RESTRICTED_TABS.includes(resolvedTarget)) {
+            sessionStorage.setItem(STORAGE_UNLOCKED_TAB_KEY, resolvedTarget);
+          }
+        } catch {}
+        setActiveTabState(resolvedTarget);
       }
     }
   };
@@ -687,7 +834,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: trimmed })
       });
-      if (res.ok) {
+      const ct = res.headers.get('content-type') || '';
+      if (res.ok && ct.includes('application/json')) {
         const data = await res.json();
         if (data?.valid) {
           if (!isMaster) {
@@ -710,28 +858,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const lockCompanyArea = () => {
+    isCompanyAreaUnlockedRef.current = false;
     setIsCompanyAreaUnlocked(false);
+    targetTabAfterUnlockRef.current = null;
+    setTargetTabAfterUnlock(null);
     try {
       sessionStorage.removeItem('appvendas_company_unlocked');
+      sessionStorage.removeItem(STORAGE_UNLOCKED_TAB_KEY);
     } catch {}
+    activeTabRef.current = 'client-store';
     setActiveTabState('client-store');
   };
 
   const setActiveTab = (tab: ActiveTab) => {
     // REGRA DE SEGURANÇA: Ao voltar para a loja do cliente, SEMPRE fechar o cadeado da empresa!
     if (tab === 'client-store') {
+      isCompanyAreaUnlockedRef.current = false;
       setIsCompanyAreaUnlocked(false);
+      targetTabAfterUnlockRef.current = null;
+      setTargetTabAfterUnlock(null);
       try {
         sessionStorage.removeItem('appvendas_company_unlocked');
+        sessionStorage.removeItem(STORAGE_UNLOCKED_TAB_KEY);
       } catch {}
+      activeTabRef.current = 'client-store';
       setActiveTabState('client-store');
       return;
     }
 
-    if (COMPANY_RESTRICTED_TABS.includes(tab) && !isCompanyAreaUnlocked) {
+    if (COMPANY_RESTRICTED_TABS.includes(tab) && !isCompanyAreaUnlockedRef.current && !isCompanyAreaUnlocked) {
       openCompanyAreaUnlock(tab);
       return;
     }
+    activeTabRef.current = tab;
+    try {
+      if (COMPANY_RESTRICTED_TABS.includes(tab)) {
+        sessionStorage.setItem(STORAGE_UNLOCKED_TAB_KEY, tab);
+      }
+    } catch {}
     setActiveTabState(tab);
   };
 
@@ -739,64 +903,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Multi-Company (Infinite Users) Workspaces
   const [companies, setCompanies] = useState<CompanyAccount[]>(() => {
-    const urlCompName = initialUrlParams?.get('nome') || ssrInitialStore?.company?.name || (initialUrlParams?.get('loja') ? initialUrlParams.get('loja')!.replace(/[-_]/g, ' ') : pathLojaName.replace(/[-_]/g, ' '));
-    const urlCompEmoji = initialUrlParams?.get('emoji') || ssrInitialStore?.company?.logoEmoji;
-    const urlCompZap = initialUrlParams?.get('zap') || ssrInitialStore?.zap || ssrInitialStore?.company?.phone;
-    const urlCompId = initialUrlParams?.get('id') || initialUrlParams?.get('empresa') || ssrInitialStore?.company?.id;
+    const urlCompName = initialUrlParams?.get('nome') || (!ssrInitialStore?.isPlaceholder ? ssrInitialStore?.company?.name : '') || (initialUrlParams?.get('loja') ? initialUrlParams.get('loja')!.replace(/[-_]/g, ' ') : pathLojaName.replace(/[-_]/g, ' '));
+    const urlCompEmoji = initialUrlParams?.get('emoji') || (!ssrInitialStore?.isPlaceholder ? ssrInitialStore?.company?.logoEmoji : '');
+    const urlCompZap = initialUrlParams?.get('zap') || (!ssrInitialStore?.isPlaceholder ? (ssrInitialStore?.zap || ssrInitialStore?.company?.phone) : '');
+    const urlCompId = initialUrlParams?.get('id') || initialUrlParams?.get('empresa') || (!ssrInitialStore?.isPlaceholder ? ssrInitialStore?.company?.id : '');
+
+    const makeDefaultPlaceholder = (): CompanyAccount => ({
+      id: DEFAULT_COMPANY_ID,
+      name: 'Minha Loja',
+      slug: 'minha-loja',
+      ownerName: 'Lojista',
+      phone: '',
+      email: '',
+      category: 'Comércio & Serviços',
+      logoEmoji: '🏪',
+      createdAt: new Date().toISOString()
+    });
 
     const list: CompanyAccount[] = (() => {
-      try {
-        const saved = localStorage.getItem(STORAGE_COMPANIES_KEY);
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            return parsed.map(c => ({
-              ...c,
-              name: (c.name === 'MARCIA ALVES' || c.name === 'appvendas' || c.name === 'App vendas' || c.name === 'App Vendas' || !c.name) ? 'Minha Loja' : c.name,
-              ownerName: (c.ownerName === 'Marcia Alves' || c.ownerName === 'MARCIA ALVES' || c.ownerName === 'Administrador' || c.ownerName === 'Meu Usuário' || !c.ownerName) ? 'Lojista' : c.ownerName,
-              email: c.email === 'marciaalves050709@gmail.com' ? '' : (c.email || '')
-            }));
-          }
-        }
-      } catch {}
-
-      const legacySettings = (() => {
+      // Unregistered visitors opening / ALWAYS start cleanly with Placeholder company (never polluted by past shared-link visits)
+      if (initialHasRegisteredCompany) {
         try {
-          const s = localStorage.getItem(STORAGE_KEYS.PAYMENT_SETTINGS);
-          return s ? JSON.parse(s) : null;
-        } catch {
-          return null;
-        }
-      })();
-
-      const initialName = (legacySettings?.merchantName === 'MARCIA ALVES' || legacySettings?.merchantName === 'appvendas' || legacySettings?.merchantName === 'App vendas' || legacySettings?.merchantName === 'App Vendas' || !legacySettings?.merchantName)
-        ? 'Minha Loja'
-        : legacySettings.merchantName;
-
-      return [{
-        id: DEFAULT_COMPANY_ID,
-        name: initialName,
-        slug: initialName.toLowerCase().replace(/\s+/g, '-'),
-        ownerName: 'Lojista',
-        phone: legacySettings?.merchantWhatsapp || '',
-        email: '',
-        category: 'Comércio & Serviços',
-        logoEmoji: '🏪',
-        createdAt: new Date().toISOString()
-      }];
+          const saved = localStorage.getItem(STORAGE_COMPANIES_KEY);
+          if (saved) {
+            const parsed = JSON.parse(saved);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              const filtered = parsed
+                .filter((c: any) => initialOwnedCompanyIds.length === 0 || initialOwnedCompanyIds.includes(c?.id))
+                .map((c: any) => ({
+                  ...c,
+                  name: (c.name === 'MARCIA ALVES' || c.name === 'appvendas' || c.name === 'App vendas' || c.name === 'App Vendas' || !c.name) ? 'Minha Loja' : c.name,
+                  ownerName: (c.ownerName === 'Marcia Alves' || c.ownerName === 'MARCIA ALVES' || c.ownerName === 'Administrador' || c.ownerName === 'Meu Usuário' || !c.ownerName) ? 'Lojista' : c.ownerName,
+                  email: c.email === 'marciaalves050709@gmail.com' ? '' : (c.email || '')
+                }));
+              if (filtered.length > 0) return filtered;
+            }
+          }
+        } catch {}
+      }
+      return [makeDefaultPlaceholder()];
     })();
 
-    // If a shared company was accessed via URL (by name, slug, or id), match or register without overwriting another store
-    if (rawUrlStore) {
+    // If a specific shared company was accessed via URL, hold it in React state WITHOUT polluting persisted owned companies
+    if (isExplicitStoreUrl && rawUrlStore) {
       const targetNormalized = normalizeStoreSlug(rawUrlStore);
       const urlDisplayNorm = normalizeStoreSlug(urlCompName || rawUrlStore);
-      const isDefaultPlaceholder = (c: CompanyAccount) => c.name === 'Minha Loja' || c.name === 'appvendas';
-      const existingIdx = list.findIndex(c => 
-        normalizeStoreSlug(c.slug) === targetNormalized ||
-        normalizeStoreSlug(c.name) === targetNormalized ||
-        normalizeStoreSlug(c.name) === urlDisplayNorm ||
-        (urlCompId && c.id === urlCompId && (isDefaultPlaceholder(c) || normalizeStoreSlug(c.name) === urlDisplayNorm)) ||
-        (list.length === 1 && !urlCompId && isDefaultPlaceholder(list[0]))
+      const isDefaultPlaceholder = (c: CompanyAccount) => isPlaceholderCompanyName(c.name);
+      const existingIdx = list.findIndex(c =>
+        (targetNormalized && (normalizeStoreSlug(c.slug) === targetNormalized || normalizeStoreSlug(c.name) === targetNormalized)) ||
+        (urlDisplayNorm && normalizeStoreSlug(c.name) === urlDisplayNorm) ||
+        (urlCompId && c.id === urlCompId && (isDefaultPlaceholder(c) || normalizeStoreSlug(c.name) === urlDisplayNorm))
       );
 
       if (existingIdx >= 0) {
@@ -808,13 +964,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
       } else {
         const collidesWithOther = urlCompId && list.some(c => c.id === urlCompId);
-        const newId = (!urlCompId || collidesWithOther)
+        const newId = (!urlCompId || collidesWithOther || isPlaceholderCompanyName(urlCompId))
           ? `empresa_${targetNormalized || Date.now()}`
           : urlCompId;
         list.push({
           id: newId,
           name: urlCompName || rawUrlStore.replace(/[-_]/g, ' '),
-          slug: (urlCompName || rawUrlStore).toLowerCase().replace(/\s+/g, '-'),
+          slug: normalizeStoreSlug(urlCompName || rawUrlStore) || 'loja',
           ownerName: 'Lojista',
           phone: urlCompZap || '',
           email: '',
@@ -829,28 +985,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   });
 
   const [activeCompanyId, setActiveCompanyId] = useState<string>(() => {
-    if (rawUrlStore) {
+    if (isExplicitStoreUrl && rawUrlStore) {
       const targetNormalized = normalizeStoreSlug(rawUrlStore);
       const urlDisplayNorm = normalizeStoreSlug(initialUrlParams?.get('nome') || rawUrlStore);
-      const urlCompId = initialUrlParams?.get('id') || initialUrlParams?.get('empresa');
-      const isDefaultPlaceholder = (c: CompanyAccount) => c.name === 'Minha Loja' || c.name === 'appvendas';
-      const found = companies.find(c => 
-        normalizeStoreSlug(c.slug) === targetNormalized ||
-        normalizeStoreSlug(c.name) === targetNormalized ||
-        normalizeStoreSlug(c.name) === urlDisplayNorm ||
-        (urlCompId && c.id === urlCompId && (isDefaultPlaceholder(c) || normalizeStoreSlug(c.name) === urlDisplayNorm)) ||
-        (companies.length === 1 && !urlCompId && isDefaultPlaceholder(companies[0]))
+      const urlCompId = initialUrlParams?.get('id') || initialUrlParams?.get('empresa') || (!ssrInitialStore?.isPlaceholder ? ssrInitialStore?.company?.id : '');
+      const isDefaultPlaceholder = (c: CompanyAccount) => isPlaceholderCompanyName(c.name);
+      const found = companies.find(c =>
+        (targetNormalized && (normalizeStoreSlug(c.slug) === targetNormalized || normalizeStoreSlug(c.name) === targetNormalized)) ||
+        (urlDisplayNorm && normalizeStoreSlug(c.name) === urlDisplayNorm) ||
+        (urlCompId && c.id === urlCompId && (isDefaultPlaceholder(c) || normalizeStoreSlug(c.name) === urlDisplayNorm))
       );
       if (found) return found.id;
       return `empresa_${targetNormalized || Date.now()}`;
     }
-    const directCompId = initialUrlParams?.get('id') || initialUrlParams?.get('empresa');
-    if (directCompId) return directCompId;
+    if (!initialHasRegisteredCompany) return DEFAULT_COMPANY_ID;
     try {
       const saved = localStorage.getItem(STORAGE_ACTIVE_COMPANY_KEY);
-      if (saved) return saved;
+      if (saved && companies.some(c => c.id === saved)) return saved;
     } catch {}
-    return DEFAULT_COMPANY_ID;
+    return companies[0]?.id || DEFAULT_COMPANY_ID;
   });
 
   // Active Company Object
@@ -945,15 +1098,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
       };
 
+      // Unregistered visitor on root URL stays strictly clean (never reads old shared-store settings from localStorage)
+      if (!isExplicitStoreUrl && !initialHasRegisteredCompany) {
+        return normalizeSettings({ ...DEFAULT_PAYMENT_SETTINGS, merchantName: currentCompany.name });
+      }
+
       const tenantSaved = localStorage.getItem(getTenantKey('payment_settings', activeCompanyId));
       if (tenantSaved) {
         const parsed = JSON.parse(tenantSaved);
         return normalizeSettings(parsed);
       }
-      const saved = localStorage.getItem(STORAGE_KEYS.PAYMENT_SETTINGS);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        return normalizeSettings({ ...parsed, merchantName: currentCompany.name });
+      if (activeCompanyId === DEFAULT_COMPANY_ID && initialHasRegisteredCompany && initialOwnedCompanyIds.includes(DEFAULT_COMPANY_ID)) {
+        const saved = localStorage.getItem(STORAGE_KEYS.PAYMENT_SETTINGS);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          return normalizeSettings({ ...parsed, merchantName: currentCompany.name });
+        }
       }
       return normalizeSettings({ ...DEFAULT_PAYMENT_SETTINGS, merchantName: currentCompany.name });
     } catch {
@@ -1064,6 +1224,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
+    // ISOLATION GUARANTEE: A visitor on root URL without a registered/owned company ALWAYS starts with 0 products
+    if (!isExplicitStoreUrl && !initialHasRegisteredCompany) {
+      return [];
+    }
+
     try {
       const tenantSaved = localStorage.getItem(getTenantKey('products', activeCompanyId));
       if (tenantSaved) {
@@ -1075,7 +1240,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return parsed;
         }
       }
-      if (activeCompanyId === DEFAULT_COMPANY_ID && !rawUrlStore && initialHasRegisteredCompany) {
+      if (activeCompanyId === DEFAULT_COMPANY_ID && !rawUrlStore && initialHasRegisteredCompany && initialOwnedCompanyIds.includes(DEFAULT_COMPANY_ID)) {
         const saved = localStorage.getItem(STORAGE_KEYS.PRODUCTS);
         if (saved) {
           try {
@@ -1200,6 +1365,70 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [extendedTrialClients]);
 
+  // Hydrate & merge extended trial clients from server (+ peer AI Studio container if active) so all devices share registered/expired numbers
+  useEffect(() => {
+    let active = true;
+    const mergeClients = (incoming: any[]) => {
+      if (!active || !Array.isArray(incoming) || incoming.length === 0) return;
+      setExtendedTrialClients((prev) => {
+        const map = new Map<string, ExtendedTrialClient>();
+        for (const item of [...prev, ...incoming]) {
+          if (!item) continue;
+          const normalizedItem: ExtendedTrialClient = {
+            ...item,
+            clientName: String(item.clientName || item.name || 'Cliente'),
+            clientPhone: String(item.clientPhone || item.phone || '')
+          };
+          const digits = normalizedItem.clientPhone.replace(/\D/g, '');
+          const canon = digits.startsWith('55') && digits.length >= 12 ? digits.slice(2) : digits;
+          const key = canon.length >= 8 ? canon : String(normalizedItem.id || normalizedItem.clientName || '');
+          if (!key) continue;
+          const cur = map.get(key);
+          if (!cur || new Date(normalizedItem.extendedAt || 0).getTime() > new Date(cur.extendedAt || 0).getTime()) {
+            map.set(key, normalizedItem);
+          }
+        }
+        return Array.from(map.values());
+      });
+    };
+
+    // Push any locally cached extended trial clients to server (merge mode) so server never lacks local entries
+    if (extendedTrialClients.length > 0) {
+      const localExtPayload = JSON.stringify({ clients: extendedTrialClients });
+      fetch('/api/admin/extended-trials', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: localExtPayload
+      })
+        .then((res) => (res.ok && (res.headers.get('content-type') || '').includes('application/json') ? res.json() : null))
+        .then((data) => {
+          if (data?.clients) mergeClients(data.clients);
+        })
+        .catch(() => {});
+    }
+
+    fetch(`/api/admin/extended-trials?t=${Date.now()}`, { cache: 'no-store' })
+      .then((res) => (res.ok && (res.headers.get('content-type') || '').includes('application/json') ? res.json() : null))
+      .then((data) => {
+        if (data?.clients) mergeClients(data.clients);
+      })
+      .catch(() => {});
+
+    const peerOrigin = getPeerAIStudioOrigin();
+    if (peerOrigin) {
+      fetch(`${peerOrigin}/api/admin/extended-trials?t=${Date.now()}`, { cache: 'no-store', signal: AbortSignal.timeout(2500) })
+        .then((res) => (res.ok && (res.headers.get('content-type') || '').includes('application/json') ? res.json() : null))
+        .then((data) => {
+          if (data?.clients) mergeClients(data.clients);
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // Simulation test block mode for the administrator to test unpaid blocking
   const [isTestBlockMode, setIsTestBlockMode] = useState<boolean>(() => {
     try {
@@ -1212,6 +1441,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isAdminPasswordModalOpen, setIsAdminPasswordModalOpen] = useState<boolean>(false);
   const openAdminPasswordModal = () => {
     setIsAdminPasswordModalOpen(true);
+  };
+
+  // Firebase Admin Cloud Auth & Real-Time Stores Stream
+  const [isFirebaseAdmin, setIsFirebaseAdmin] = useState<boolean>(false);
+  const [firebaseAdminEmail, setFirebaseAdminEmail] = useState<string | null>(null);
+  const [cloudStores, setCloudStores] = useState<FirestoreStoreRecord[]>([]);
+  const hasSeededCloudRef = useRef<boolean>(false);
+
+  const signInFirebaseAdmin = async (): Promise<boolean> => {
+    try {
+      const user = await signInAdminWithGoogle();
+      setIsFirebaseAdmin(true);
+      setFirebaseAdminEmail(user.email || ADMIN_EMAIL);
+      showToast(
+        'success',
+        'Nuvem Conectada!',
+        'Sincronização em tempo real ativada para todos os cadastros feitos pelo Instagram e outros celulares.'
+      );
+      return true;
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.includes('popup-closed-by-user')) {
+        showToast('info', 'Login Cancelado', 'A janela do Google foi fechada antes de concluir o acesso.');
+      } else if (msg.includes('popup-blocked')) {
+        showToast('warning', 'Pop-up Bloqueado', 'Permita pop-ups neste navegador ou acesse pelo Chrome/Safari fora do aplicativo.');
+      } else {
+        showToast('error', 'Erro ao Conectar Google', msg || `Conecte usando a conta ${ADMIN_EMAIL}.`);
+      }
+      return false;
+    }
+  };
+
+  const signOutFirebaseAdmin = async (): Promise<void> => {
+    await signOutAdmin().catch(() => {});
+    setIsFirebaseAdmin(false);
+    setFirebaseAdminEmail(null);
+    setCloudStores([]);
+    showToast('info', 'Nuvem Desconectada', 'Sessão Google da Administradora encerrada.');
   };
 
   // Administrator identification:
@@ -1626,6 +1893,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.setItem(STORAGE_KEYS.SUBSCRIPTION, JSON.stringify(updated));
       localStorage.setItem('appvendas_pix_paid', 'true');
       localStorage.setItem('appvendas_pix_paid_timestamp', Date.now().toString());
+      if (!isMasterKey && activeCompanyIdRef.current && activeCompanyIdRef.current !== DEFAULT_COMPANY_ID) {
+        localStorage.setItem(`appvendas_company_${activeCompanyIdRef.current}_subscription`, JSON.stringify(updated));
+      }
       window.dispatchEvent(new Event('storage'));
     } catch {
       // ignore
@@ -1633,6 +1903,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     setSubscription(updated);
     setIsSubscriptionModalOpen(false);
+    if (!isMasterKey && currentCompanyRef.current?.name && !isPlaceholderCompanyName(currentCompanyRef.current.name)) {
+      syncStoreToServer(
+        currentCompanyRef.current,
+        paymentSettingsRef.current,
+        activeSellerRef.current,
+        productsRef.current,
+        { setAsActive: false, subscriptionStatus: updated }
+      ).catch(() => {});
+    }
 
     // Audio & Visual celebratory feedback: Confetti & Serpentina + Bank Sound
     try {
@@ -1842,8 +2121,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         localStorage.setItem(STORAGE_EXTENDED_TRIAL_CLIENTS_KEY, JSON.stringify(updated));
       } catch {}
+      const extPayload = JSON.stringify({ clients: updated });
+      fetch('/api/admin/extended-trials', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: extPayload
+      }).catch(() => {});
+      const peerOrigin = getPeerAIStudioOrigin();
+      if (peerOrigin) {
+        fetch(`${peerOrigin}/api/admin/extended-trials`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: extPayload
+        }).catch(() => {});
+      }
       return updated;
     });
+
+    void upsertExtendedTrialToFirestore(newRecord).catch(() => {});
 
     try {
       sounds.playPixSuccess();
@@ -1859,13 +2154,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const removeExtendedTrialClient = (id: string) => {
+    const targetToDelete = extendedTrialClients.find(c => c.id === id);
     setExtendedTrialClients(prev => {
       const updated = prev.filter(c => c.id !== id);
       try {
         localStorage.setItem(STORAGE_EXTENDED_TRIAL_CLIENTS_KEY, JSON.stringify(updated));
       } catch {}
+      const extPayload = JSON.stringify({ clients: updated, mode: 'replace' });
+      fetch('/api/admin/extended-trials', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: extPayload
+      }).catch(() => {});
+      const peerOrigin = getPeerAIStudioOrigin();
+      if (peerOrigin) {
+        fetch(`${peerOrigin}/api/admin/extended-trials`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: extPayload
+        }).catch(() => {});
+      }
       return updated;
     });
+    if (targetToDelete) {
+      void deleteExtendedTrialFromFirestore(targetToDelete).catch(() => {});
+    }
     showToast('info', 'Liberação Removida', 'O registro de liberação foi excluído.');
   };
 
@@ -1911,6 +2224,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     return false;
+  };
+
+  const checkAndApplyClientTrialExtensionAsync = async (nameOrPhone: string): Promise<boolean> => {
+    if (checkAndApplyClientTrialExtension(nameOrPhone)) {
+      return true;
+    }
+    const digits = (nameOrPhone || '').replace(/\D/g, '');
+    if (digits.length < 8) return false;
+    const cloudClaim = await lookupTrialClaimByPhoneFromFirestore(nameOrPhone).catch(() => null);
+    if (!cloudClaim) return false;
+    const isExpired = cloudClaim.status === 'EXPIRED' || (cloudClaim.expiresAt ? new Date(cloudClaim.expiresAt).getTime() <= Date.now() : false);
+    if (isExpired) return false;
+    extendTrialForCurrentDevice(cloudClaim.daysAdded || 2, cloudClaim.clientName, cloudClaim.clientPhone);
+    return true;
   };
 
   // Auto-activate trial extension if opened via custom link (?liberar=teste2dias or ?extensao=2dias)
@@ -1966,14 +2293,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         } catch {}
       }
 
-      // Persist active store slug so installed apps opened from home screen load the right store
-      if (targetUrlSlug) {
+      // Persist last visited slug ONLY when it belongs to an owned store (so visiting someone else's store never pollutes root launch)
+      const isOwnedInitial = ownedCompanyIdsRef.current.includes(activeCompanyId);
+      if (targetUrlSlug && !isPlaceholderCompanyName(targetUrlSlug) && isOwnedInitial) {
         try {
           localStorage.setItem('appvendas_last_visited_store_slug', targetUrlSlug);
           localStorage.setItem('appvendas_last_store_slug', targetUrlSlug);
         } catch {}
       }
-      if (incomingName) {
+      if (incomingName && !isPlaceholderCompanyName(incomingName) && isOwnedInitial) {
         try {
           localStorage.setItem('appvendas_last_visited_store_name', incomingName);
         } catch {}
@@ -2052,32 +2380,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const cNorm = normalizeStoreSlug(c.name);
         const sNorm = normalizeStoreSlug(c.slug);
         return (targetUrlSlug && (cNorm === targetUrlSlug || sNorm === targetUrlSlug)) ||
-          (urlCompId && c.id === urlCompId && (c.name === 'Minha Loja' || c.name === 'appvendas' || cNorm === targetUrlSlug));
+          (urlCompId && c.id === urlCompId && (isPlaceholderCompanyName(c.name) || cNorm === targetUrlSlug));
       });
       const resolvedUrlCompId = matchingCompany?.id || (targetUrlSlug ? `empresa_${targetUrlSlug}` : (urlCompId || activeCompanyId));
+      const isOwnedUrlStore = ownedCompanyIdsRef.current.includes(resolvedUrlCompId);
 
       if (resolvedUrlCompId && resolvedUrlCompId !== activeCompanyId) {
         setActiveCompanyId(resolvedUrlCompId);
-        try { localStorage.setItem(STORAGE_ACTIVE_COMPANY_KEY, resolvedUrlCompId); } catch {}
+        if (isOwnedUrlStore) {
+          try { localStorage.setItem(STORAGE_ACTIVE_COMPANY_KEY, resolvedUrlCompId); } catch {}
+        }
       }
 
       if (urlParsedProducts.length > 0) {
         try {
           localStorage.setItem(getTenantKey('products', resolvedUrlCompId), JSON.stringify(urlParsedProducts));
-          if (resolvedUrlCompId === DEFAULT_COMPANY_ID) {
-            localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(urlParsedProducts));
-          }
         } catch {}
       }
 
-      if (incomingName && incomingName.toLowerCase() !== 'minha loja' && incomingName.toLowerCase() !== 'loja') {
+      if (incomingName && !isPlaceholderCompanyName(incomingName)) {
         const targetSlug = normalizeStoreSlug(incomingName) || incomingName.toLowerCase().replace(/\s+/g, '-');
         setCompanies(prev => {
-          const isPlaceholder = (c: CompanyAccount) => c.name === 'Minha Loja' || c.name === 'appvendas';
-          const idx = prev.findIndex(c => 
-            normalizeStoreSlug(c.slug) === normalizeStoreSlug(targetSlug) || 
+          const idx = prev.findIndex(c =>
+            normalizeStoreSlug(c.slug) === normalizeStoreSlug(targetSlug) ||
             normalizeStoreSlug(c.name) === normalizeStoreSlug(incomingName) ||
-            (resolvedUrlCompId && c.id === resolvedUrlCompId && (isPlaceholder(c) || normalizeStoreSlug(c.name) === normalizeStoreSlug(incomingName)))
+            (resolvedUrlCompId && c.id === resolvedUrlCompId && (isPlaceholderCompanyName(c.name) || normalizeStoreSlug(c.name) === normalizeStoreSlug(incomingName)))
           );
           if (idx >= 0) {
             const updated = [...prev];
@@ -2088,7 +2415,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               logoEmoji: params.get('emoji') || updated[idx].logoEmoji,
               phone: params.get('zap') || updated[idx].phone,
             };
-            try { localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(updated)); } catch {}
+            if (isOwnedUrlStore) {
+              try { localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(updated.filter(c => ownedCompanyIdsRef.current.includes(c.id)))); } catch {}
+            }
             return updated;
           } else {
             const newComp: CompanyAccount = {
@@ -2103,7 +2432,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               createdAt: new Date().toISOString()
             };
             const updated = [...prev, newComp];
-            try { localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(updated)); } catch {}
+            if (isOwnedUrlStore) {
+              try { localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(updated.filter(c => ownedCompanyIdsRef.current.includes(c.id)))); } catch {}
+            }
             return updated;
           }
         });
@@ -2127,7 +2458,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       const urlPhoneDigits = (params.get('cel') || params.get('celular') || params.get('zap') || '').replace(/\D/g, '');
-      const isRootAppLaunch = !targetUrlSlug && !urlCompId && !pathShortCode && urlPhoneDigits.length < 8;
+      const cleanUrlStoreSlug = isPlaceholderCompanyName(targetUrlSlug) ? '' : targetUrlSlug;
+      const isRootAppLaunch = !cleanUrlStoreSlug && !urlCompId && !pathShortCode && urlPhoneDigits.length < 8;
       const ownCompanySlug = hasRegisteredCompanyRef.current
         ? (normalizeStoreSlug(currentCompany?.slug || currentCompany?.name) || activeCompanyId || '')
         : '';
@@ -2138,28 +2470,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
 
+      const ownIdQuery = (activeCompanyId && activeCompanyId !== DEFAULT_COMPANY_ID)
+        ? `&companyId=${encodeURIComponent(activeCompanyId)}`
+        : '';
       const fetchEndpoint = pathShortCode
         ? `/api/short/${encodeURIComponent(pathShortCode)}?t=${Date.now()}`
-        : targetUrlSlug || urlCompId
-          ? `/api/stores/${encodeURIComponent(targetUrlSlug || urlCompId || '')}?t=${Date.now()}`
+        : cleanUrlStoreSlug || urlCompId
+          ? `/api/stores/${encodeURIComponent(cleanUrlStoreSlug || urlCompId || '')}?t=${Date.now()}${urlCompId && !isPlaceholderCompanyName(urlCompId) ? `&companyId=${encodeURIComponent(urlCompId)}` : ''}`
           : urlPhoneDigits.length >= 8
             ? `/api/stores/by-phone/${encodeURIComponent(urlPhoneDigits)}?t=${Date.now()}`
-            : `/api/stores/${encodeURIComponent(ownCompanySlug)}?t=${Date.now()}`;
+            : `/api/stores/${encodeURIComponent(ownCompanySlug)}?t=${Date.now()}${ownIdQuery}`;
 
-      // 2. Fetch store catalog and settings from backend API (respecting newer ?p= URL products)
+      // 2. Fetch store catalog and settings from backend API (with Firestore publicCatalogs fallback for static hosting / apvendas1.com.br)
       fetch(fetchEndpoint, { cache: 'no-store' })
         .then(res => {
           const ct = res.headers.get('content-type') || '';
           return res.ok && ct.includes('application/json') ? res.json() : null;
         })
-        .then(data => {
+        .catch(() => null)
+        .then(async (apiData) => {
+          let data = apiData;
+          if ((!data || data.isPlaceholder) && (cleanUrlStoreSlug || ownCompanySlug)) {
+            const fsSlug = cleanUrlStoreSlug || ownCompanySlug;
+            const fsCatalog = await fetchPublicCatalogFromFirestore(fsSlug).catch(() => null);
+            if (fsCatalog) {
+              data = fsCatalog;
+            }
+          }
           if (!data || data.isPlaceholder) {
-            // If server doesn't have this store yet and URL brought products, seed the server right away
-            if (urlParsedProducts.length > 0 && incomingName) {
+            if (urlParsedProducts.length > 0 && incomingName && !isPlaceholderCompanyName(incomingName)) {
               const compObj: CompanyAccount = {
                 id: urlCompId || activeCompanyId || DEFAULT_COMPANY_ID,
                 name: incomingName,
-                slug: targetUrlSlug || 'loja',
+                slug: cleanUrlStoreSlug || 'loja',
                 ownerName: 'Lojista',
                 phone: params.get('zap') || '',
                 email: '',
@@ -2176,6 +2519,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }
             return;
           }
+
+          const matchesOwnRegistered = isRootAppLaunch && hasRegisteredCompanyRef.current && (
+            data.company?.id === activeCompanyId ||
+            (!data.company?.id && normalizeStoreSlug(data.slug || data.company?.name) === ownCompanySlug)
+          );
+          const hasIdConflict = Boolean(
+            isRootAppLaunch &&
+            data.company?.id &&
+            activeCompanyId !== DEFAULT_COMPANY_ID &&
+            data.company.id !== activeCompanyId
+          );
+          const incomingMatchesCurrent = !hasIdConflict && Boolean(cleanUrlStoreSlug || urlCompId || pathShortCode || matchesOwnRegistered);
+          if (!incomingMatchesCurrent) return;
 
           if (data.hasPassword) {
             setServerHasPassword(true);
@@ -2199,11 +2555,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 localStorage.setItem(getTenantKey('products', targetCompId), JSON.stringify(data.products));
               } catch {}
             } else if (!serverHasProducts) {
-              // Server store has 0 products — seed it with URL snapshot once
               const compObj: CompanyAccount = data.company?.name ? { ...data.company, name: incomingName || data.company.name } : {
                 id: urlCompId || activeCompanyId || DEFAULT_COMPANY_ID,
                 name: incomingName || currentCompany.name,
-                slug: targetUrlSlug || 'loja',
+                slug: cleanUrlStoreSlug || 'loja',
                 ownerName: 'Lojista',
                 phone: params.get('zap') || '',
                 email: '',
@@ -2223,7 +2578,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (data.products.length === 1 && data.products[0]?.name === 'Sal') {
               return;
             }
-            if (data.products.length > 0 || targetUrlSlug || pathShortCode) {
+            if (data.products.length > 0 || cleanUrlStoreSlug || pathShortCode) {
               setProducts(prev => {
                 const prevStr = JSON.stringify(prev);
                 const newStr = JSON.stringify(data.products);
@@ -2233,26 +2588,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               try {
                 localStorage.setItem(getTenantKey('products', activeCompanyId), JSON.stringify(data.products));
                 localStorage.setItem(getTenantKey('products', targetCompId), JSON.stringify(data.products));
-                if (targetCompId === DEFAULT_COMPANY_ID || activeCompanyId === DEFAULT_COMPANY_ID) {
-                  localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(data.products));
-                }
               } catch {}
             }
           }
 
-          const isDefaultName = (n?: string) => !n || n === 'Minha Loja' || n === 'Minha Empresa' || n === 'appvendas' || n === 'App vendas' || n === 'App Vendas';
-          const matchesOwnRegistered = isRootAppLaunch && hasRegisteredCompanyRef.current && (
-            data.company?.id === activeCompanyId ||
-            normalizeStoreSlug(data.slug || data.company?.name) === ownCompanySlug
-          );
-          const incomingMatchesCurrent = Boolean(targetUrlSlug || urlCompId || pathShortCode || matchesOwnRegistered);
-
-          if (data.company && data.company.name && !data.isPlaceholder && incomingMatchesCurrent) {
+          if (data.company && data.company.name && !data.isPlaceholder) {
             const targetCompId = data.company.id || urlCompId || activeCompanyId;
             const resolvedCompName = incomingName || data.company.name;
             const resolvedCompSlug = data.slug || normalizeStoreSlug(resolvedCompName) || data.company.slug;
+            const targetIsOwned = ownedCompanyIdsRef.current.includes(targetCompId) || ownedCompanyIdsRef.current.includes(activeCompanyId);
             setCompanies(prev => {
-              const idx = prev.findIndex(c => c.id === targetCompId || normalizeStoreSlug(c.slug) === normalizeStoreSlug(resolvedCompSlug));
+              const idx = prev.findIndex(c => c.id === targetCompId || (isRootAppLaunch && normalizeStoreSlug(c.slug) === normalizeStoreSlug(resolvedCompSlug)));
               if (idx >= 0) {
                 const merged = {
                   ...prev[idx],
@@ -2264,21 +2610,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 if (JSON.stringify(prev[idx]) === JSON.stringify(merged)) return prev;
                 const copy = [...prev];
                 copy[idx] = merged;
-                try { localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(copy)); } catch {}
+                if (targetIsOwned) {
+                  try { localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(copy.filter(c => ownedCompanyIdsRef.current.includes(c.id)))); } catch {}
+                }
                 return copy;
               }
               const next = [...prev, { ...data.company, id: targetCompId, name: resolvedCompName, slug: resolvedCompSlug }];
-              try { localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(next)); } catch {}
+              if (targetIsOwned) {
+                try { localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(next.filter(c => ownedCompanyIdsRef.current.includes(c.id)))); } catch {}
+              }
               return next;
             });
             if (targetCompId && targetCompId !== activeCompanyId) {
               setActiveCompanyId(targetCompId);
-              try { localStorage.setItem(STORAGE_ACTIVE_COMPANY_KEY, targetCompId); } catch {}
+              if (targetIsOwned) {
+                try { localStorage.setItem(STORAGE_ACTIVE_COMPANY_KEY, targetCompId); } catch {}
+              }
             }
             if (resolvedCompName && typeof document !== 'undefined') {
               document.title = `${resolvedCompName} - Catálogo & Pedidos`;
             }
-            if (resolvedCompSlug) {
+            if (resolvedCompSlug && targetIsOwned) {
               try {
                 localStorage.setItem('appvendas_last_visited_store_slug', resolvedCompSlug);
                 localStorage.setItem('appvendas_last_store_slug', resolvedCompSlug);
@@ -2286,20 +2638,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               } catch {}
             }
           }
-          if (data.paymentSettings && incomingMatchesCurrent) {
+          if (data.paymentSettings) {
             const targetCompId = data.company?.id || urlCompId || activeCompanyId;
             setPaymentSettings(ps => {
               const rawSellerList = Array.isArray(data.paymentSettings.sellers)
                 ? data.paymentSettings.sellers.map((s: SellerProfile) => ({
                     ...s,
-                    merchantName: isDefaultName(s.merchantName) ? (incomingName || data.company?.name || ps.merchantName) : (incomingName || data.company?.name || s.merchantName)
+                    merchantName: isPlaceholderCompanyName(s.merchantName) ? (incomingName || data.company?.name || ps.merchantName) : (incomingName || data.company?.name || s.merchantName)
                   }))
                 : ps.sellers;
               const matchedCanalSeller = urlCanal && Array.isArray(rawSellerList)
                 ? (rawSellerList.find((s: SellerProfile) => s.id === urlCanal) ||
                    (/^canal_(\d+)$/i.test(urlCanal) ? rawSellerList[parseInt(urlCanal.replace(/\D/g, ''), 10) - 1] : undefined))
                 : undefined;
-              const resolvedMerchant = incomingName || data.company?.name || (isDefaultName(data.paymentSettings.merchantName) ? ps.merchantName : data.paymentSettings.merchantName);
+              const resolvedMerchant = incomingName || data.company?.name || (isPlaceholderCompanyName(data.paymentSettings.merchantName) ? ps.merchantName : data.paymentSettings.merchantName);
               const next = {
                 ...ps,
                 ...data.paymentSettings,
@@ -2333,8 +2685,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   activeCompanyIdRef.current = activeCompanyId;
   const paymentSettingsRef = useRef<PaymentSettings>(paymentSettings);
   paymentSettingsRef.current = paymentSettings;
-  const isCompanyAreaUnlockedRef = useRef<boolean>(isCompanyAreaUnlocked);
-  isCompanyAreaUnlockedRef.current = isCompanyAreaUnlocked;
   const isAdminRef = useRef<boolean>(isAdmin);
   isAdminRef.current = isAdmin;
   const isMasterAdminRef = useRef<boolean>(isMasterAdmin);
@@ -2361,10 +2711,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const curParams = typeof window !== 'undefined'
         ? new URLSearchParams((window.location.search || '').replace(/%26/gi, '&'))
         : null;
-      const curUrlLoja = curParams?.get('loja') || curParams?.get('empresa') || pathLojaName;
+      const pathnameNow = typeof window !== 'undefined' ? (window.location.pathname || '') : '';
+      const curPathParts = pathnameNow.split('/').filter(Boolean);
+      const curPathLoja = curPathParts[0] === 'loja' && curPathParts[1] ? decodeURIComponent(curPathParts[1]) : '';
+      const curPathShort = curPathParts[0] === 'l' && curPathParts[1] ? decodeURIComponent(curPathParts[1]) : '';
+      const curUrlLojaRaw = curParams?.get('loja') || curParams?.get('empresa') || curPathLoja;
+      const curUrlLoja = isPlaceholderCompanyName(curUrlLojaRaw) ? '' : curUrlLojaRaw;
       const curUrlZap = (curParams?.get('zap') || curParams?.get('cel') || curParams?.get('celular') || curParams?.get('whatsapp') || '').replace(/\D/g, '');
       const curUrlCanal = (curParams?.get('canal') || ssrInitialStore?.canal || '').trim();
-      const isOnRootUrl = !curUrlLoja && !pathShortCode && curUrlZap.length < 8;
+      const isOnRootUrl = !curUrlLoja && !curPathShort && curUrlZap.length < 8;
 
       if (isOnRootUrl && !hasRegisteredCompanyRef.current) {
         return false;
@@ -2385,6 +2740,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const incomingPrevSlugs: string[] = Array.isArray(opts?.previousSlugs)
         ? opts.previousSlugs
         : (Array.isArray(storeData.previousSlugs) ? storeData.previousSlugs : []);
+
+      // Strict tenant ID conflict block: never overwrite an owned workspace with another tenant sharing a name
+      const isOwnedActive = ownedCompanyIdsRef.current.includes(activeId);
+      const hasTenantConflict = Boolean(
+        incomingCompId &&
+        activeId &&
+        activeId !== DEFAULT_COMPANY_ID &&
+        incomingCompId !== activeId &&
+        (isOnRootUrl || isOwnedActive)
+      );
+      if (hasTenantConflict && !opts?.fromShortCode) {
+        return false;
+      }
 
       const matchesSlug = (targetNorm: string, targetClean: string) => {
         if (!targetNorm && !targetClean) return false;
@@ -2507,6 +2875,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       if (incomingCompany && !isPlaceholderCompanyName(incomingCompany.name)) {
+        const shouldPersistOwnedMeta = ownedCompanyIdsRef.current.includes(activeId) || ownedCompanyIdsRef.current.includes(incomingCompId);
         setCompanies(prev => {
           const idx = prev.findIndex(c =>
             c.id === activeId ||
@@ -2525,17 +2894,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (JSON.stringify(prev[idx]) === JSON.stringify(merged)) return prev;
           const next = [...prev];
           next[idx] = merged;
-          try { localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(next)); } catch {}
+          if (shouldPersistOwnedMeta) {
+            try { localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(next.filter(c => ownedCompanyIdsRef.current.includes(c.id)))); } catch {}
+          }
           return next;
         });
 
-        try {
-          if (resolvedSlug) {
-            localStorage.setItem('appvendas_last_visited_store_slug', resolvedSlug);
-            localStorage.setItem('appvendas_last_store_slug', resolvedSlug);
-          }
-          localStorage.setItem('appvendas_last_visited_store_name', incomingCompany.name);
-        } catch {}
+        if (shouldPersistOwnedMeta) {
+          try {
+            if (resolvedSlug) {
+              localStorage.setItem('appvendas_last_visited_store_slug', resolvedSlug);
+              localStorage.setItem('appvendas_last_store_slug', resolvedSlug);
+            }
+            localStorage.setItem('appvendas_last_visited_store_name', incomingCompany.name);
+          } catch {}
+        }
       }
 
       return true;
@@ -2561,20 +2934,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const handleServerVersionCheck = (rawVersion?: string) => {
       const nextVer = String(rawVersion || '').replace(/^v/i, '').trim();
       if (!nextVer) return;
+      if (!isVersionNewer(nextVer, CLIENT_APP_VERSION)) return;
       setAppVersion(nextVer);
-      if (nextVer !== CLIENT_APP_VERSION) {
-        window.dispatchEvent(new CustomEvent('app-update-available', { detail: { version: nextVer } }));
-        try {
-          const tsKey = `pwa_version_upgraded_ts_${nextVer}`;
-          const lastAttempt = Number(sessionStorage.getItem(tsKey) || '0');
-          if (Date.now() - lastAttempt >= 15000 && !(window as any).__is_reloading_app) {
-            sessionStorage.setItem(tsKey, String(Date.now()));
-            if (typeof (window as any).__clearAppCacheAndReload === 'function') {
-              (window as any).__clearAppCacheAndReload(nextVer);
-            }
+      window.dispatchEvent(new CustomEvent('app-update-available', { detail: { version: nextVer } }));
+      try {
+        // Never force a page reload while merchant is inside the unlocked Restricted Area or typing the password
+        if (isCompanyAreaUnlockedRef.current || isCompanyPasswordModalOpenRef.current) {
+          return;
+        }
+        const tsKey = `pwa_version_upgraded_ts_${nextVer}`;
+        const lastAttempt = Number(sessionStorage.getItem(tsKey) || '0');
+        if (Date.now() - lastAttempt >= 15000 && !(window as any).__is_reloading_app) {
+          sessionStorage.setItem(tsKey, String(Date.now()));
+          if (typeof (window as any).__clearAppCacheAndReload === 'function') {
+            (window as any).__clearAppCacheAndReload(nextVer);
           }
-        } catch {}
-      }
+        }
+      } catch {}
     };
 
     const connectLiveSync = (forceNew = false) => {
@@ -2639,7 +3015,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     forceReconnectSseRef.current = () => {
-      const staleOrClosed = !eventSource || eventSource.readyState !== 1 || Date.now() - lastSseActivityRef.current > 12000;
+      const staleOrClosed = !eventSource || eventSource.readyState !== 1 || Date.now() - lastSseActivityRef.current > 4000;
       if (staleOrClosed) {
         connectLiveSync(true);
       }
@@ -2724,7 +3100,192 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, []);
 
+  // Firebase Admin Cloud Auth & Real-Time Firestore Listeners (stores + extendedTrials)
+  useEffect(() => {
+    let unsubStores: (() => void) | null = null;
+    let unsubTrials: (() => void) | null = null;
+
+    const cleanupCloudListeners = () => {
+      if (unsubStores) {
+        unsubStores();
+        unsubStores = null;
+      }
+      if (unsubTrials) {
+        unsubTrials();
+        unsubTrials = null;
+      }
+    };
+
+    const unsubAuth = subscribeToAuthState((user) => {
+      cleanupCloudListeners();
+      if (isAuthenticatedAdmin(user)) {
+        setIsFirebaseAdmin(true);
+        setFirebaseAdminEmail(user?.email || ADMIN_EMAIL);
+
+        unsubStores = subscribeAllFirestoreStores(
+          (stores) => {
+            setCloudStores(stores);
+          },
+          () => {}
+        );
+
+        unsubTrials = subscribeExtendedTrialsFromFirestore((fsClients) => {
+          setExtendedTrialClients((prev) => {
+            const byId = new Map<string, ExtendedTrialClient>();
+            for (const c of [...fsClients, ...prev]) {
+              if (!c?.id) continue;
+              if (!byId.has(c.id)) {
+                byId.set(c.id, c);
+              }
+            }
+            const merged = Array.from(byId.values());
+            try {
+              localStorage.setItem(STORAGE_EXTENDED_TRIAL_CLIENTS_KEY, JSON.stringify(merged));
+            } catch {}
+            return merged;
+          });
+        });
+
+        if (!hasSeededCloudRef.current) {
+          hasSeededCloudRef.current = true;
+          syncedTenantBgSigRef.current.clear();
+          syncAllLocalTenantsRef.current?.().catch(() => {});
+
+          // Seed any existing local extended trials + backend catalog stores to cloud
+          try {
+            const savedExt = localStorage.getItem(STORAGE_EXTENDED_TRIAL_CLIENTS_KEY);
+            if (savedExt) {
+              const parsed = JSON.parse(savedExt);
+              if (Array.isArray(parsed)) {
+                parsed.forEach((c: ExtendedTrialClient) => {
+                  if (c?.clientPhone) {
+                    void upsertExtendedTrialToFirestore(c).catch(() => {});
+                  }
+                });
+              }
+            }
+          } catch {}
+
+          fetch(`/api/admin/stores-catalog?t=${Date.now()}`, { cache: 'no-store' })
+            .then((r) => (r.ok && (r.headers.get('content-type') || '').includes('application/json') ? r.json() : null))
+            .then(async (res) => {
+              if (res && Array.isArray(res.stores)) {
+                for (const st of res.stores) {
+                  if (!st?.company?.name || st.isPlaceholder) continue;
+                  await syncStoreToFirestore(
+                    st.company,
+                    st.paymentSettings,
+                    st.activeSeller,
+                    Array.isArray(st.products) ? st.products : [],
+                    {
+                      subscriptionStatus: st.subscriptionStatus || undefined,
+                      hasPassword: Boolean(st.hasPassword)
+                    }
+                  ).catch(() => {});
+                }
+              }
+            })
+            .catch(() => {});
+        }
+      } else {
+        setIsFirebaseAdmin(false);
+        setFirebaseAdminEmail(null);
+        setCloudStores([]);
+        hasSeededCloudRef.current = false;
+      }
+    });
+
+    return () => {
+      cleanupCloudListeners();
+      unsubAuth();
+    };
+  }, []);
+
   // High-Frequency Real-Time Fallback Polling (Every 4s when active) + Immediate Mobile Resume Sync
+  const syncedTenantBgSigRef = useRef<Map<string, string>>(new Map());
+  const syncAllLocalTenantsRef = useRef<() => Promise<void>>(async () => {});
+
+  syncAllLocalTenantsRef.current = async () => {
+    if (typeof window === 'undefined' || typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const readLS = (k: string) => {
+      try {
+        const raw = localStorage.getItem(k);
+        return raw ? JSON.parse(raw) : null;
+      } catch {
+        return null;
+      }
+    };
+
+    try {
+      const candidateCompanies: CompanyAccount[] = [];
+      const seenIds = new Set<string>();
+      const pushComp = (c: any) => {
+        if (!c || !c.id || seenIds.has(c.id)) return;
+        seenIds.add(c.id);
+        candidateCompanies.push(c);
+      };
+
+      const storedList = readLS(STORAGE_COMPANIES_KEY);
+      if (Array.isArray(storedList)) storedList.forEach(pushComp);
+      for (const id of ownedCompanyIdsRef.current) {
+        if (!seenIds.has(id) && id === currentCompanyRef.current?.id) {
+          pushComp(currentCompanyRef.current);
+        }
+      }
+
+      for (const comp of candidateCompanies) {
+        const isCurrent = comp.id === activeCompanyIdRef.current;
+        const tenantSettings: PaymentSettings = isCurrent
+          ? paymentSettingsRef.current
+          : (readLS(getTenantKey('payment_settings', comp.id)) ||
+             readLS(`appvendas_tenant_${comp.id}_payment_settings`) ||
+             DEFAULT_PAYMENT_SETTINGS);
+        const tenantProducts: Product[] = isCurrent
+          ? productsRef.current
+          : (readLS(getTenantKey('products', comp.id)) ||
+             readLS(`appvendas_tenant_${comp.id}_products`) ||
+             []);
+        const tenantSeller: SellerProfile | undefined = isCurrent
+          ? activeSellerRef.current
+          : (Array.isArray(tenantSettings?.sellers) && tenantSettings.sellers.length > 0
+              ? tenantSettings.sellers.find((s) => s.id === tenantSettings.activeSellerId) || tenantSettings.sellers[0]
+              : undefined);
+        const tenantSub: StoreSubscriptionSnapshot | undefined =
+          readLS(`appvendas_company_${comp.id}_subscription`) ||
+          readLS(getTenantKey('subscription', comp.id)) ||
+          undefined;
+
+        const hasRealPhone = Boolean(
+          (comp.phone && comp.phone.replace(/\D/g, '').length >= 8) ||
+          (tenantSettings?.merchantWhatsapp && tenantSettings.merchantWhatsapp.replace(/\D/g, '').length >= 8) ||
+          (tenantSeller?.whatsapp && tenantSeller.whatsapp.replace(/\D/g, '').length >= 8)
+        );
+        if (isPlaceholderCompanyName(comp.name) && tenantProducts.length === 0 && !hasRealPhone) {
+          continue;
+        }
+
+        const sig = JSON.stringify({
+          id: comp.id,
+          name: comp.name,
+          phone: comp.phone,
+          mw: tenantSettings?.merchantWhatsapp,
+          prodsLen: tenantProducts.length,
+          sub: tenantSub?.isSubscribed,
+          trialStart: tenantSub?.trialStartDate
+        });
+        if (syncedTenantBgSigRef.current.get(comp.id) === sig) continue;
+
+        const ok = await syncStoreToServer(comp, tenantSettings, tenantSeller, tenantProducts, {
+          setAsActive: false,
+          subscriptionStatus: tenantSub
+        }).catch(() => false);
+        if (ok) {
+          syncedTenantBgSigRef.current.set(comp.id, sig);
+        }
+      }
+    } catch {}
+  };
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
 
@@ -2738,7 +3299,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (isDisposed) return;
       forceReconnectSseRef.current?.();
       refreshStoreCatalogRef.current?.().catch(() => {});
+      syncAllLocalTenantsRef.current?.().catch(() => {});
     };
+
+    const initialBgSyncTimer = setTimeout(() => {
+      if (!isDisposed) {
+        syncAllLocalTenantsRef.current?.().catch(() => {});
+      }
+    }, 800);
 
     const interval = setInterval(pollCheck, 4000);
     const onVisibilityChange = () => {
@@ -2767,6 +3335,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     return () => {
       isDisposed = true;
+      clearTimeout(initialBgSyncTimer);
       clearInterval(interval);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('focus', onFocus);
@@ -2791,6 +3360,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
     setSubscription(updated);
     setCurrentTimeMs(Date.now());
+    if (activeCompanyIdRef.current && activeCompanyIdRef.current !== DEFAULT_COMPANY_ID) {
+      try {
+        localStorage.setItem(`appvendas_company_${activeCompanyIdRef.current}_subscription`, JSON.stringify(updated));
+      } catch {}
+      if (currentCompanyRef.current?.name && !isPlaceholderCompanyName(currentCompanyRef.current.name)) {
+        syncStoreToServer(
+          currentCompanyRef.current,
+          paymentSettingsRef.current,
+          activeSellerRef.current,
+          productsRef.current,
+          { setAsActive: false, subscriptionStatus: updated }
+        ).catch(() => {});
+      }
+    }
     showToast('warning', '⛔ Teste Expirado: Bloqueio Ativado', 'O período de 2 dias foi marcado como expirado. Acesso bloqueado até o Pix ser realizado!');
   };
 
@@ -2808,19 +3391,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     showToast('info', `Simulação do ${daysFromStart + 1}º Dia`, `Calculado com ${daysFromStart} dias passados.`);
   };
 
-  // Persist companies list
+  // Persist ONLY owned companies list (never persist visited shared-store links into owned storage)
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(companies));
+      const ownedList = companies.filter(c => ownedCompanyIdsRef.current.includes(c.id));
+      if (ownedList.length > 0) {
+        localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(ownedList));
+      }
     } catch {
       // ignore
     }
-  }, [companies]);
+  }, [companies, ownedCompanyIds]);
 
-  // Persist active company ID and reload per-company password
+  // Persist active company ID ONLY if owned by this device container
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_ACTIVE_COMPANY_KEY, activeCompanyId);
+      if (ownedCompanyIdsRef.current.includes(activeCompanyId)) {
+        localStorage.setItem(STORAGE_ACTIVE_COMPANY_KEY, activeCompanyId);
+      }
     } catch {
       // ignore
     }
@@ -2869,7 +3457,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
       localStorage.setItem(tenantKey, JSON.stringify(products));
-      if (activeCompanyId === DEFAULT_COMPANY_ID) {
+      if (activeCompanyId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(products));
       }
     } catch {
@@ -2880,7 +3468,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     try {
       localStorage.setItem(getTenantKey('sales', activeCompanyId), JSON.stringify(sales));
-      if (activeCompanyId === DEFAULT_COMPANY_ID) {
+      if (activeCompanyId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.SALES, JSON.stringify(sales));
       }
     } catch {
@@ -2891,7 +3479,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     try {
       localStorage.setItem(getTenantKey('movements', activeCompanyId), JSON.stringify(movements));
-      if (activeCompanyId === DEFAULT_COMPANY_ID) {
+      if (activeCompanyId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.MOVEMENTS, JSON.stringify(movements));
       }
     } catch {
@@ -2902,7 +3490,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     try {
       localStorage.setItem(getTenantKey('customers', activeCompanyId), JSON.stringify(customers));
-      if (activeCompanyId === DEFAULT_COMPANY_ID) {
+      if (activeCompanyId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.CUSTOMERS, JSON.stringify(customers));
       }
     } catch {
@@ -2913,7 +3501,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     try {
       localStorage.setItem(getTenantKey('suppliers', activeCompanyId), JSON.stringify(suppliers));
-      if (activeCompanyId === DEFAULT_COMPANY_ID) {
+      if (activeCompanyId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.SUPPLIERS, JSON.stringify(suppliers));
       }
     } catch {
@@ -2924,7 +3512,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     try {
       localStorage.setItem(getTenantKey('shift', activeCompanyId), JSON.stringify(currentShift));
-      if (activeCompanyId === DEFAULT_COMPANY_ID) {
+      if (activeCompanyId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.SHIFT, JSON.stringify(currentShift));
       }
     } catch {
@@ -2935,7 +3523,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     try {
       localStorage.setItem(getTenantKey('payment_settings', activeCompanyId), JSON.stringify(paymentSettings));
-      if (activeCompanyId === DEFAULT_COMPANY_ID) {
+      if (activeCompanyId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.PAYMENT_SETTINGS, JSON.stringify(paymentSettings));
       }
     } catch {
@@ -2945,32 +3533,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updatePaymentSettings = (newSettings: Partial<PaymentSettings>) => {
     hasMerchantMutationRef.current = true;
-    const nextSettings: PaymentSettings = { ...paymentSettings, ...newSettings };
+    const liveActiveId = activeCompanyIdRef.current;
+    const liveComp = currentCompanyRef.current;
+    const livePs = paymentSettingsRef.current;
+    const liveProds = productsRef.current;
+    const nextSettings: PaymentSettings = { ...livePs, ...newSettings };
+    paymentSettingsRef.current = nextSettings;
     setPaymentSettings(nextSettings);
     try {
-      localStorage.setItem(getTenantKey('payment_settings', activeCompanyId), JSON.stringify(nextSettings));
-      if (activeCompanyId === DEFAULT_COMPANY_ID) {
-        localStorage.setItem(STORAGE_KEYS.PAYMENT_SETTINGS, JSON.stringify(nextSettings));
-      }
+      localStorage.setItem(getTenantKey('payment_settings', liveActiveId), JSON.stringify(nextSettings));
     } catch {}
 
-    let syncedCompany = currentCompany;
+    let syncedCompany = liveComp;
     if ((newSettings.merchantName && newSettings.merchantName.trim()) || newSettings.merchantWhatsapp !== undefined) {
       const cleanName = newSettings.merchantName?.trim();
       const cleanPhone = newSettings.merchantWhatsapp !== undefined ? newSettings.merchantWhatsapp.trim() : undefined;
       syncedCompany = {
-        ...currentCompany,
+        ...liveComp,
         ...(cleanName ? { name: cleanName, slug: normalizeStoreSlug(cleanName) || cleanName.toLowerCase().replace(/\s+/g, '-') } : {}),
         ...(cleanPhone !== undefined ? { phone: cleanPhone } : {})
       };
+      currentCompanyRef.current = syncedCompany;
       setCompanies(prev => {
-        const next = prev.map(c => c.id === activeCompanyId ? {
-          ...c,
-          ...(cleanName ? { name: cleanName, slug: normalizeStoreSlug(cleanName) || cleanName.toLowerCase().replace(/\s+/g, '-') } : {}),
-          ...(cleanPhone !== undefined ? { phone: cleanPhone } : {})
-        } : c);
+        const next = prev.map(c => c.id === liveActiveId ? syncedCompany : c);
         try {
-          localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(next));
+          localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(next.filter(c => ownedCompanyIdsRef.current.includes(c.id))));
         } catch {}
         return next;
       });
@@ -2979,8 +3566,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
-    const activeSel = nextSettings.sellers?.find(s => s.id === nextSettings.activeSellerId) || nextSettings.sellers?.[0] || activeSeller;
-    syncStoreToServer(syncedCompany, nextSettings, activeSel, products, { setAsActive: true }).catch(() => {});
+    const activeSel = nextSettings.sellers?.find(s => s.id === nextSettings.activeSellerId) || nextSettings.sellers?.[0] || activeSellerRef.current;
+    if (activeSel) activeSellerRef.current = activeSel;
+    syncStoreToServer(syncedCompany, nextSettings, activeSel, liveProds, { setAsActive: true }).catch(() => {});
     showToast('success', 'Configurações Salvas', 'Preferências salvas com sucesso.');
   };
 
@@ -3025,15 +3613,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const signature = JSON.stringify({
         companyId: currentCompany.id,
         companyName: currentCompany.name,
+        companyPhone: currentCompany.phone || '',
         paymentSettings,
         activeSellerId: activeSeller?.id,
         products
       });
       if (signature === lastSyncedSignatureRef.current) return;
-      lastSyncedSignatureRef.current = signature;
-      syncStoreToServer(currentCompany, paymentSettings, activeSeller, products, { setAsActive: true }).catch(() => {});
+      let cancelled = false;
+      let retryTimer: ReturnType<typeof setTimeout> | null = null;
+      const attemptSync = async (retriesLeft: number) => {
+        if (cancelled) return;
+        const ok = await syncStoreToServer(currentCompany, paymentSettings, activeSeller, products, { setAsActive: true }).catch(() => false);
+        if (cancelled) return;
+        if (ok) {
+          lastSyncedSignatureRef.current = signature;
+        } else if (retriesLeft > 0) {
+          retryTimer = setTimeout(() => {
+            attemptSync(retriesLeft - 1);
+          }, 3000);
+        }
+      };
+      attemptSync(2);
+      return () => {
+        cancelled = true;
+        if (retryTimer) clearTimeout(retryTimer);
+      };
     }
-  }, [currentCompany?.name, currentCompany?.id, products, paymentSettings, activeSeller, isCompanyAreaUnlocked, isAdmin, isMasterAdmin]);
+  }, [currentCompany?.name, currentCompany?.id, currentCompany?.phone, products, paymentSettings, activeSeller, isCompanyAreaUnlocked, isAdmin, isMasterAdmin]);
 
   const setActiveSellerId = (id: string) => {
     const target = sellers.find(s => s.id === id);
@@ -3147,17 +3753,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const trimmed = newName.trim();
     if (!trimmed) return;
     hasMerchantMutationRef.current = true;
+    const liveActiveId = activeCompanyIdRef.current;
+    const liveComp = currentCompanyRef.current;
+    const livePs = paymentSettingsRef.current;
+    const liveProds = productsRef.current;
+    const liveSeller = activeSellerRef.current;
     const newSlug = normalizeStoreSlug(trimmed) || trimmed.toLowerCase().replace(/\s+/g, '-');
-    const updatedCompany: CompanyAccount = { ...currentCompany, name: trimmed, slug: newSlug };
+    const updatedCompany: CompanyAccount = { ...liveComp, name: trimmed, slug: newSlug };
     const nextSettings: PaymentSettings = {
-      ...paymentSettings,
+      ...livePs,
       merchantName: trimmed,
-      sellers: paymentSettings.sellers ? paymentSettings.sellers.map(s => ({ ...s, merchantName: trimmed })) : paymentSettings.sellers
+      sellers: livePs.sellers ? livePs.sellers.map(s => ({ ...s, merchantName: trimmed })) : livePs.sellers
     };
+    currentCompanyRef.current = updatedCompany;
+    paymentSettingsRef.current = nextSettings;
     setCompanies(prev => {
-      const next = prev.map(c => c.id === activeCompanyId ? updatedCompany : c);
+      const next = prev.map(c => c.id === liveActiveId ? updatedCompany : c);
       try {
-        localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(next));
+        localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(next.filter(c => ownedCompanyIdsRef.current.includes(c.id))));
       } catch {}
       return next;
     });
@@ -3167,7 +3780,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.setItem('appvendas_last_store_slug', newSlug);
       localStorage.setItem('appvendas_last_visited_store_name', trimmed);
     } catch {}
-    syncStoreToServer(updatedCompany, nextSettings, activeSeller, products, { setAsActive: true, isRename: true }).catch(() => {});
+    syncStoreToServer(updatedCompany, nextSettings, liveSeller, liveProds, { setAsActive: true, isRename: true }).catch(() => {});
     if (typeof document !== 'undefined') {
       document.title = `${trimmed} - Gestão & Vendas`;
     }
@@ -3176,8 +3789,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateCurrentCompany = (data: Partial<CompanyAccount>) => {
     hasMerchantMutationRef.current = true;
-    // If ownerName or phone matches Márcia Alves, auto-apply master admin
-    const current = companies.find(c => c.id === activeCompanyId) || currentCompany;
+    const liveActiveId = activeCompanyIdRef.current;
+    const current = companies.find(c => c.id === liveActiveId) || currentCompanyRef.current;
+    const livePs = paymentSettingsRef.current;
+    const liveProds = productsRef.current;
+    const liveSeller = activeSellerRef.current;
     const checkName = data.ownerName !== undefined ? data.ownerName : current?.ownerName;
     const checkPhone = data.phone !== undefined ? data.phone : current?.phone;
     if (checkIsAdminCredentials(checkName, checkPhone)) {
@@ -3196,32 +3812,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...(cleanPhoneUpdate !== undefined ? { phone: cleanPhoneUpdate } : {})
     };
 
+    currentCompanyRef.current = updatedCompObj;
     setCompanies(prev => {
-      const next = prev.map(c => (c.id === activeCompanyId ? updatedCompObj : c));
+      const next = prev.map(c => (c.id === liveActiveId ? updatedCompObj : c));
       try {
-        localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(next));
+        localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(next.filter(c => ownedCompanyIdsRef.current.includes(c.id))));
       } catch {}
       return next;
     });
 
     const nextSettings: PaymentSettings = (data.name || cleanPhoneUpdate !== undefined)
       ? {
-          ...paymentSettings,
+          ...livePs,
           ...(cleanNameUpdate ? { merchantName: cleanNameUpdate } : {}),
           ...(cleanPhoneUpdate !== undefined ? { merchantWhatsapp: cleanPhoneUpdate } : {}),
-          sellers: paymentSettings.sellers ? paymentSettings.sellers.map((s, idx) => ({
+          sellers: livePs.sellers ? livePs.sellers.map((s, idx) => ({
             ...s,
             ...(cleanNameUpdate ? { merchantName: cleanNameUpdate } : {}),
-            ...(cleanPhoneUpdate !== undefined && (s.id === paymentSettings.activeSellerId || idx === 0) && (!s.whatsapp || s.whatsapp === current?.phone) ? { whatsapp: cleanPhoneUpdate } : {})
-          })) : paymentSettings.sellers
+            ...(cleanPhoneUpdate !== undefined && (s.id === livePs.activeSellerId || idx === 0) && (!s.whatsapp || s.whatsapp === current?.phone) ? { whatsapp: cleanPhoneUpdate } : {})
+          })) : livePs.sellers
         }
-      : paymentSettings;
+      : livePs;
 
     if (data.name || cleanPhoneUpdate !== undefined) {
       if ((cleanNameUpdate && !isPlaceholderCompanyName(cleanNameUpdate)) || (cleanPhoneUpdate && cleanPhoneUpdate.replace(/\D/g, '').length >= 8)) {
-        hasRegisteredCompanyRef.current = true;
-        setHasRegisteredCompany(true);
-        try { localStorage.setItem(STORAGE_COMPANY_REGISTERED_KEY, 'true'); } catch {}
+        markCompanyAsOwned(liveActiveId);
       }
       if (updatedSlug) {
         try {
@@ -3230,13 +3845,60 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (cleanNameUpdate) localStorage.setItem('appvendas_last_visited_store_name', cleanNameUpdate);
         } catch {}
       }
+      paymentSettingsRef.current = nextSettings;
       setPaymentSettings(nextSettings);
       if (cleanNameUpdate && typeof document !== 'undefined') {
         document.title = `${cleanNameUpdate} - Gestão & Vendas`;
       }
     }
 
-    syncStoreToServer(updatedCompObj, nextSettings, activeSeller, products, { setAsActive: true, isRename: Boolean(cleanNameUpdate) }).catch(() => {});
+    syncStoreToServer(updatedCompObj, nextSettings, liveSeller, liveProds, { setAsActive: true, isRename: Boolean(cleanNameUpdate) }).catch(() => {});
+  };
+
+  const startFreshNewStore = () => {
+    const freshPlaceholder: CompanyAccount = {
+      id: DEFAULT_COMPANY_ID,
+      name: 'Minha Loja',
+      slug: 'minha-loja',
+      ownerName: 'Lojista',
+      phone: '',
+      email: '',
+      category: 'Comércio & Serviços',
+      logoEmoji: '🏪',
+      createdAt: new Date().toISOString()
+    };
+    hasMerchantMutationRef.current = false;
+    hasRegisteredCompanyRef.current = false;
+    setHasRegisteredCompany(false);
+    isCompanyAreaUnlockedRef.current = false;
+    setIsCompanyAreaUnlocked(false);
+    try {
+      sessionStorage.removeItem('appvendas_company_unlocked');
+      sessionStorage.removeItem(STORAGE_UNLOCKED_TAB_KEY);
+    } catch {}
+
+    activeCompanyIdRef.current = DEFAULT_COMPANY_ID;
+    currentCompanyRef.current = freshPlaceholder;
+    paymentSettingsRef.current = DEFAULT_PAYMENT_SETTINGS;
+    productsRef.current = [];
+
+    setActiveCompanyId(DEFAULT_COMPANY_ID);
+    setCompanies(prev => (prev.some(c => c.id === DEFAULT_COMPANY_ID) ? prev : [freshPlaceholder, ...prev]));
+    setProducts([]);
+    setSales([]);
+    setMovements([]);
+    setSuppliers([]);
+    setPaymentSettings(DEFAULT_PAYMENT_SETTINGS);
+    setCart([]);
+    activeTabRef.current = 'client-store';
+    setActiveTabState('client-store');
+
+    if (typeof window !== 'undefined' && (window.location.pathname !== '/' || window.location.search)) {
+      try { window.history.replaceState({}, '', '/'); } catch {}
+    }
+    if (typeof document !== 'undefined') {
+      document.title = 'appvendas - Vendas e Controle de Estoque';
+    }
   };
 
   const registerMerchantWorkspace = (data: {
@@ -3260,16 +3922,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       checkAndApplyAdminCredentials(cleanOwner, cleanPhone);
     }
 
-    const existingPlaceholderOnly =
-      companies.length === 1 &&
-      companies[0].id === DEFAULT_COMPANY_ID &&
-      isPlaceholderCompanyName(companies[0].name) &&
-      products.length === 0;
-
-    const newId = existingPlaceholderOnly
-      ? `empresa_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`
-      : `empresa_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+    const newId = `empresa_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
     const baseSlug = normalizeStoreSlug(cleanName) || cleanName.toLowerCase().replace(/\s+/g, '-');
+    registrationPendingRef.current = { companyId: newId, timestamp: Date.now() };
 
     const newComp: CompanyAccount = {
       id: newId,
@@ -3302,9 +3957,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       activeSellerId: initialSeller.id,
     };
 
-    const updatedCompanies = existingPlaceholderOnly ? [newComp] : [...companies, newComp];
+    const existingOwned = companies.filter(c => ownedCompanyIdsRef.current.includes(c.id) && !isPlaceholderCompanyName(c.name));
+    const updatedCompanies = [...existingOwned, newComp];
+    const nextOwnedIds = Array.from(new Set([...ownedCompanyIdsRef.current, newId]));
+    ownedCompanyIdsRef.current = nextOwnedIds;
+    setOwnedCompanyIds(nextOwnedIds);
+
+    // Update live refs SYNCHRONOUSLY before React commits so immediate addProduct() uses this exact new workspace
+    activeCompanyIdRef.current = newId;
+    currentCompanyRef.current = newComp;
+    paymentSettingsRef.current = initialTenantSettings;
+    productsRef.current = [];
+    activeSellerRef.current = initialSeller;
+    lastSyncedSignatureRef.current = '';
+
     try {
       localStorage.setItem(STORAGE_COMPANY_REGISTERED_KEY, 'true');
+      localStorage.setItem(STORAGE_OWNED_COMPANY_IDS_KEY, JSON.stringify(nextOwnedIds));
       localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(updatedCompanies));
       localStorage.setItem(STORAGE_ACTIVE_COMPANY_KEY, newId);
       localStorage.setItem(getTenantKey('products', newId), JSON.stringify([]));
@@ -3323,6 +3992,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         localStorage.setItem('appvendas_last_visited_store_name', cleanName);
       }
       sessionStorage.setItem('appvendas_company_unlocked', 'true');
+      sessionStorage.setItem(STORAGE_UNLOCKED_TAB_KEY, 'quick-add-product');
     } catch {}
 
     urlCatalogInfoRef.current = { hasUrlProducts: false, hasExplicitVersion: false, urlVersion: 0, urlSlug: '' };
@@ -3342,19 +4012,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setServerHasPassword(true);
     }
 
+    isCompanyAreaUnlockedRef.current = true;
     setIsCompanyAreaUnlocked(true);
+    activeTabRef.current = 'quick-add-product';
     setActiveTabState('quick-add-product');
 
-    syncStoreToServer(newComp, initialTenantSettings, initialSeller, [], {
+    const newTrialSub: StoreSubscriptionSnapshot = {
+      isSubscribed: false,
+      trialStartDate: new Date().toISOString(),
+      trialDurationDays: 2,
+      planName: 'Plano Pro (2 Dias Grátis de Teste)'
+    };
+    try {
+      localStorage.setItem(`appvendas_company_${newId}_subscription`, JSON.stringify(newTrialSub));
+    } catch {}
+
+    const syncOpts = {
       forceClear: true,
       setAsActive: true,
       isNewRegistration: true,
       companyPassword: cleanPass,
-      onResolvedSlug: (resolvedSlug) => {
-        if (resolvedSlug && resolvedSlug !== newComp.slug) {
+      subscriptionStatus: newTrialSub,
+      onResolvedSlug: (resolvedSlug: string) => {
+        registrationPendingRef.current = null;
+        const effectiveSlug = resolvedSlug || baseSlug;
+        if (resolvedSlug && resolvedSlug !== currentCompanyRef.current.slug) {
+          currentCompanyRef.current = { ...currentCompanyRef.current, slug: resolvedSlug };
           setCompanies(prev => {
             const next = prev.map(c => (c.id === newId ? { ...c, slug: resolvedSlug } : c));
-            try { localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(next)); } catch {}
+            try { localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(next.filter(c => ownedCompanyIdsRef.current.includes(c.id)))); } catch {}
             return next;
           });
           try {
@@ -3362,8 +4048,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             localStorage.setItem('appvendas_last_store_slug', resolvedSlug);
           } catch {}
         }
+        // Bind browser URL directly to this company's /loja/:slug so iPhone Share -> Add to Home Screen saves the store's own app!
+        if (typeof window !== 'undefined' && effectiveSlug && window.location.pathname === '/') {
+          try {
+            window.history.replaceState({}, '', `/loja/${encodeURIComponent(effectiveSlug)}`);
+          } catch {}
+        }
       }
-    }).catch(() => {});
+    };
+
+    const runRegSync = async (retriesLeft: number) => {
+      const ok = await syncStoreToServer(newComp, initialTenantSettings, initialSeller, [], syncOpts).catch(() => false);
+      if (ok) {
+        lastSyncedSignatureRef.current = JSON.stringify({
+          companyId: newId,
+          companyName: cleanName,
+          companyPhone: cleanPhone,
+          paymentSettings: initialTenantSettings,
+          activeSellerId: initialSeller.id,
+          products: productsRef.current
+        });
+      } else {
+        registrationPendingRef.current = null;
+        if (retriesLeft > 0) {
+          setTimeout(() => runRegSync(retriesLeft - 1), 2500);
+        }
+      }
+    };
+    void runRegSync(2);
 
     if (typeof document !== 'undefined') {
       document.title = `${cleanName} - Gestão & Vendas`;
@@ -3371,11 +4083,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return newComp;
   };
 
-  const createCompany = (companyData: { name: string; ownerName?: string; phone?: string; category?: string; logoEmoji?: string; password?: string }): CompanyAccount => {
+  const createCompany = (companyData: { name: string; ownerName?: string; phone?: string; category?: string; logoEmoji?: string; password?: string; subscriptionOverride?: StoreSubscriptionSnapshot }): CompanyAccount => {
     hasMerchantMutationRef.current = true;
     hasRegisteredCompanyRef.current = true;
     setHasRegisteredCompany(true);
-    // If ownerName or phone matches Márcia Alves, auto-apply master admin
     if (checkIsAdminCredentials(companyData.ownerName, companyData.phone)) {
       checkAndApplyAdminCredentials(companyData.ownerName, companyData.phone);
     }
@@ -3383,15 +4094,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const newId = `empresa_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
     const cleanPhone = companyData.phone?.trim() || '';
     const cleanPass = companyData.password?.trim() || '';
+    const baseSlug = normalizeStoreSlug(companyData.name.trim()) || companyData.name.trim().toLowerCase().replace(/\s+/g, '-');
+    registrationPendingRef.current = { companyId: newId, timestamp: Date.now() };
+    const createdSubSnapshot: StoreSubscriptionSnapshot = companyData.subscriptionOverride || {
+      isSubscribed: false,
+      trialStartDate: new Date().toISOString(),
+      trialDurationDays: 2,
+      planName: 'Plano Pro (2 Dias Grátis de Teste)'
+    };
+
     const newComp: CompanyAccount = {
       id: newId,
       name: companyData.name.trim(),
-      slug: normalizeStoreSlug(companyData.name.trim()) || companyData.name.trim().toLowerCase().replace(/\s+/g, '-'),
+      slug: baseSlug,
       ownerName: companyData.ownerName?.trim() || 'Usuário',
       phone: cleanPhone,
       category: companyData.category || 'Comércio & Varejo',
       logoEmoji: companyData.logoEmoji || '🏪',
-      createdAt: new Date().toISOString()
+      createdAt: createdSubSnapshot.trialStartDate || new Date().toISOString()
     };
 
     const initialSeller: SellerProfile = {
@@ -3414,9 +4134,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       activeSellerId: initialSeller.id,
     };
 
-    const updatedCompanies = [...companies, newComp];
+    const existingOwned = companies.filter(c => ownedCompanyIdsRef.current.includes(c.id) && !isPlaceholderCompanyName(c.name));
+    const updatedCompanies = [...existingOwned, newComp];
+    const nextOwnedIds = Array.from(new Set([...ownedCompanyIdsRef.current, newId]));
+    ownedCompanyIdsRef.current = nextOwnedIds;
+    setOwnedCompanyIds(nextOwnedIds);
+
+    activeCompanyIdRef.current = newId;
+    currentCompanyRef.current = newComp;
+    paymentSettingsRef.current = initialTenantSettings;
+    productsRef.current = [];
+    activeSellerRef.current = initialSeller;
+    lastSyncedSignatureRef.current = '';
+
     try {
       localStorage.setItem(STORAGE_COMPANY_REGISTERED_KEY, 'true');
+      localStorage.setItem(STORAGE_OWNED_COMPANY_IDS_KEY, JSON.stringify(nextOwnedIds));
       localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(updatedCompanies));
       localStorage.setItem(STORAGE_ACTIVE_COMPANY_KEY, newId);
       localStorage.setItem(getTenantKey('products', newId), JSON.stringify([]));
@@ -3425,6 +4158,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.setItem(getTenantKey('customers', newId), JSON.stringify([]));
       localStorage.setItem(getTenantKey('suppliers', newId), JSON.stringify([]));
       localStorage.setItem(getTenantKey('payment_settings', newId), JSON.stringify(initialTenantSettings));
+      localStorage.setItem(`appvendas_company_${newId}_subscription`, JSON.stringify(createdSubSnapshot));
       if (cleanPass.length >= 4) {
         localStorage.setItem(getTenantKey('company_password', newId), cleanPass);
         localStorage.setItem(getTenantKey('company_has_custom_password', newId), 'true');
@@ -3446,18 +4180,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setServerHasPassword(false);
     }
 
-    // Update active store slug so background sync tracks the new company (never old store)
     urlCatalogInfoRef.current = { hasUrlProducts: false, hasExplicitVersion: false, urlVersion: 0, urlSlug: '' };
-    const newNormSlug = normalizeStoreSlug(newComp.slug || newComp.name);
-    if (newNormSlug) {
+    if (baseSlug) {
       try {
-        localStorage.setItem('appvendas_last_visited_store_slug', newNormSlug);
-        localStorage.setItem('appvendas_last_store_slug', newNormSlug);
+        localStorage.setItem('appvendas_last_visited_store_slug', baseSlug);
+        localStorage.setItem('appvendas_last_store_slug', baseSlug);
         localStorage.setItem('appvendas_last_visited_store_name', newComp.name);
       } catch {}
     }
 
-    // Switch in-memory state cleanly
     setProducts([]);
     setSales([]);
     setMovements([]);
@@ -3466,17 +4197,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setPaymentSettings(initialTenantSettings);
     setCart([]);
 
-    // Register new company cleanly on the server as active store with its own seller/phone & password
-    syncStoreToServer(newComp, initialTenantSettings, initialSeller, [], {
+    const createSyncOpts = {
       forceClear: true,
       setAsActive: true,
       isNewRegistration: true,
+      subscriptionStatus: createdSubSnapshot,
       ...(cleanPass.length >= 4 ? { companyPassword: cleanPass } : {}),
-      onResolvedSlug: (resolvedSlug) => {
-        if (resolvedSlug && resolvedSlug !== newComp.slug) {
+      onResolvedSlug: (resolvedSlug: string) => {
+        registrationPendingRef.current = null;
+        const effectiveSlug = resolvedSlug || baseSlug;
+        if (resolvedSlug && resolvedSlug !== currentCompanyRef.current.slug) {
+          currentCompanyRef.current = { ...currentCompanyRef.current, slug: resolvedSlug };
           setCompanies(prev => {
             const next = prev.map(c => (c.id === newId ? { ...c, slug: resolvedSlug } : c));
-            try { localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(next)); } catch {}
+            try { localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(next.filter(c => ownedCompanyIdsRef.current.includes(c.id)))); } catch {}
             return next;
           });
           try {
@@ -3484,8 +4218,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             localStorage.setItem('appvendas_last_store_slug', resolvedSlug);
           } catch {}
         }
+        if (typeof window !== 'undefined' && effectiveSlug && window.location.pathname === '/') {
+          try {
+            window.history.replaceState({}, '', `/loja/${encodeURIComponent(effectiveSlug)}`);
+          } catch {}
+        }
       }
-    }).catch(() => {});
+    };
+
+    const runCreateSync = async (retriesLeft: number) => {
+      const ok = await syncStoreToServer(newComp, initialTenantSettings, initialSeller, [], createSyncOpts).catch(() => false);
+      if (ok) {
+        lastSyncedSignatureRef.current = JSON.stringify({
+          companyId: newId,
+          companyName: newComp.name,
+          companyPhone: cleanPhone,
+          paymentSettings: initialTenantSettings,
+          activeSellerId: initialSeller.id,
+          products: productsRef.current
+        });
+      } else {
+        registrationPendingRef.current = null;
+        if (retriesLeft > 0) {
+          setTimeout(() => runCreateSync(retriesLeft - 1), 2500);
+        }
+      }
+    };
+    void runCreateSync(2);
 
     if (typeof document !== 'undefined') {
       document.title = `${newComp.name} - Gestão & Vendas`;
@@ -3507,9 +4266,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setLocalHasCustomPassword(nextPassInfo.hasCustom);
     setServerHasPassword(false);
     if (!isAdmin && !isMasterAdmin) {
+      isCompanyAreaUnlockedRef.current = false;
       setIsCompanyAreaUnlocked(false);
       try {
         sessionStorage.removeItem('appvendas_company_unlocked');
+        sessionStorage.removeItem(STORAGE_UNLOCKED_TAB_KEY);
       } catch {}
     }
 
@@ -3566,6 +4327,115 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (typeof document !== 'undefined') {
       document.title = `${target.name} - Gestão & Vendas`;
+    }
+  };
+
+  const loadCatalogStoreForAdminTest = (payload: {
+    company: CompanyAccount;
+    paymentSettings?: Partial<PaymentSettings>;
+    activeSeller?: SellerProfile | null;
+    products: Product[];
+    subscriptionStatus?: StoreSubscriptionSnapshot | null;
+  }) => {
+    const comp = payload.company;
+    const normSlug = normalizeStoreSlug(comp.slug || comp.name);
+    const compId = comp.id || `empresa_${normSlug || Date.now()}`;
+    const fullComp: CompanyAccount = {
+      ...comp,
+      id: compId,
+      slug: normSlug || comp.slug
+    };
+
+    const incomingProds = Array.isArray(payload.products) ? payload.products : [];
+    const baseSeller: SellerProfile = payload.activeSeller || (
+      Array.isArray(payload.paymentSettings?.sellers) && payload.paymentSettings!.sellers!.length > 0
+        ? payload.paymentSettings!.sellers![0]
+        : {
+            ...DEFAULT_SELLERS[0],
+            whatsapp: fullComp.phone || payload.paymentSettings?.merchantWhatsapp || '',
+            merchantName: fullComp.name
+          }
+    );
+    const mergedSettings: PaymentSettings = {
+      ...DEFAULT_PAYMENT_SETTINGS,
+      ...(payload.paymentSettings || {}),
+      merchantName: payload.paymentSettings?.merchantName || fullComp.name,
+      merchantWhatsapp: payload.paymentSettings?.merchantWhatsapp || fullComp.phone || baseSeller.whatsapp || '',
+      merchantCity: sanitizeMerchantCity(payload.paymentSettings?.merchantCity),
+      sellers: Array.isArray(payload.paymentSettings?.sellers) && payload.paymentSettings!.sellers!.length > 0
+        ? payload.paymentSettings!.sellers!
+        : [baseSeller],
+      activeSellerId: payload.paymentSettings?.activeSellerId || baseSeller.id
+    };
+
+    hasMerchantMutationRef.current = true;
+    hasRegisteredCompanyRef.current = true;
+    setHasRegisteredCompany(true);
+
+    activeCompanyIdRef.current = compId;
+    currentCompanyRef.current = fullComp;
+    paymentSettingsRef.current = mergedSettings;
+    productsRef.current = incomingProds;
+    activeSellerRef.current = baseSeller;
+    urlCatalogInfoRef.current = {
+      hasUrlProducts: false,
+      hasExplicitVersion: false,
+      urlVersion: 0,
+      urlSlug: normSlug || ''
+    };
+    lastSyncedSignatureRef.current = JSON.stringify({
+      companyId: compId,
+      companyName: fullComp.name,
+      paymentSettings: mergedSettings,
+      activeSellerId: baseSeller.id,
+      products: incomingProds
+    });
+
+    setCompanies(prev => {
+      const idx = prev.findIndex(c => c.id === compId || (normSlug && normalizeStoreSlug(c.slug || c.name) === normSlug));
+      if (idx >= 0) {
+        return prev.map((c, i) => (i === idx ? fullComp : c));
+      }
+      return [...prev, fullComp];
+    });
+
+    try {
+      localStorage.setItem(getTenantKey('products', compId), JSON.stringify(incomingProds));
+      localStorage.setItem(getTenantKey('payment_settings', compId), JSON.stringify(mergedSettings));
+      if (payload.subscriptionStatus) {
+        localStorage.setItem(`appvendas_company_${compId}_subscription`, JSON.stringify(payload.subscriptionStatus));
+      }
+      localStorage.setItem(STORAGE_ACTIVE_COMPANY_KEY, compId);
+      if (normSlug) {
+        localStorage.setItem('appvendas_last_visited_store_slug', normSlug);
+        localStorage.setItem('appvendas_last_store_slug', normSlug);
+        localStorage.setItem('appvendas_last_visited_store_name', fullComp.name);
+      }
+      sessionStorage.setItem('appvendas_company_unlocked', 'true');
+    } catch {}
+
+    const loadTenantSlice = <T,>(sliceKey: string, fallback: T): T => {
+      try {
+        const raw = localStorage.getItem(getTenantKey(sliceKey, compId));
+        return raw ? JSON.parse(raw) : fallback;
+      } catch {
+        return fallback;
+      }
+    };
+
+    setActiveCompanyId(compId);
+    setProducts(incomingProds);
+    setSales(loadTenantSlice<Sale[]>('sales', []));
+    setMovements(loadTenantSlice<StockMovement[]>('movements', []));
+    setCustomers(loadTenantSlice<Customer[]>('customers', []));
+    setSuppliers(loadTenantSlice<Supplier[]>('suppliers', []));
+    setPaymentSettings(mergedSettings);
+    setCart([]);
+    setIsCompanyAreaUnlocked(true);
+    setIsAdmin(true);
+
+    if (typeof document !== 'undefined') {
+      document.title = `${fullComp.name} - Gestão & Vendas`;
     }
   };
 
@@ -3943,24 +4813,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return true;
   };
 
-  // Product Operations (Immediate real-time server & storage sync)
+  // Product Operations (Immediate real-time server & storage sync using live refs to avoid stale closures after registration)
   const addProduct = (productData: Omit<Product, 'id' | 'updatedAt'>) => {
     hasMerchantMutationRef.current = true;
+    const liveActiveId = activeCompanyIdRef.current;
+    const liveComp = currentCompanyRef.current;
+    const liveSettings = paymentSettingsRef.current;
+    const liveSeller = activeSellerRef.current;
+    const liveProducts = productsRef.current;
+
     const newProduct: Product = {
       ...productData,
       id: 'prod-' + Date.now(),
       updatedAt: new Date().toISOString(),
     };
 
-    const nextProducts = [newProduct, ...products];
+    const nextProducts = [newProduct, ...liveProducts];
+    productsRef.current = nextProducts;
     setProducts(nextProducts);
     try {
-      localStorage.setItem(getTenantKey('products', activeCompanyId), JSON.stringify(nextProducts));
-      if (activeCompanyId === DEFAULT_COMPANY_ID) {
+      localStorage.setItem(getTenantKey('products', liveActiveId), JSON.stringify(nextProducts));
+      if (liveActiveId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(nextProducts));
       }
     } catch {}
-    syncStoreToServer(currentCompany, paymentSettings, activeSeller, nextProducts, { setAsActive: true }).catch(() => {});
+    syncStoreToServer(liveComp, liveSettings, liveSeller, nextProducts, { setAsActive: true }).catch(() => {});
 
     // Initial stock movement record if stock > 0
     if (newProduct.currentStock > 0) {
@@ -3987,35 +4864,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateProduct = (id: string, productData: Partial<Product>) => {
     hasMerchantMutationRef.current = true;
-    const nextProducts = products.map(p => (p.id === id ? { ...p, ...productData, updatedAt: new Date().toISOString() } : p));
+    const liveActiveId = activeCompanyIdRef.current;
+    const liveComp = currentCompanyRef.current;
+    const liveSettings = paymentSettingsRef.current;
+    const liveSeller = activeSellerRef.current;
+    const liveProducts = productsRef.current;
+
+    const nextProducts = liveProducts.map(p => (p.id === id ? { ...p, ...productData, updatedAt: new Date().toISOString() } : p));
+    productsRef.current = nextProducts;
     setProducts(nextProducts);
     try {
-      localStorage.setItem(getTenantKey('products', activeCompanyId), JSON.stringify(nextProducts));
-      if (activeCompanyId === DEFAULT_COMPANY_ID) {
+      localStorage.setItem(getTenantKey('products', liveActiveId), JSON.stringify(nextProducts));
+      if (liveActiveId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(nextProducts));
       }
     } catch {}
-    syncStoreToServer(currentCompany, paymentSettings, activeSeller, nextProducts, { setAsActive: true }).catch(() => {});
+    syncStoreToServer(liveComp, liveSettings, liveSeller, nextProducts, { setAsActive: true }).catch(() => {});
     showToast('success', 'Produto Atualizado', 'As informações foram salvas e sincronizadas.');
   };
 
   const deleteProduct = (id: string) => {
-    const prod = products.find(p => p.id === id);
+    const liveProducts = productsRef.current;
+    const prod = liveProducts.find(p => p.id === id);
     if (!prod) return;
     hasMerchantMutationRef.current = true;
+    const liveActiveId = activeCompanyIdRef.current;
+    const liveComp = currentCompanyRef.current;
+    const liveSettings = paymentSettingsRef.current;
+    const liveSeller = activeSellerRef.current;
+
     const nowIso = new Date().toISOString();
-    const nextProducts = products
+    const nextProducts = liveProducts
       .filter(p => p.id !== id)
       .map((p, idx) => (idx === 0 ? { ...p, updatedAt: nowIso } : p));
+    productsRef.current = nextProducts;
     setProducts(nextProducts);
     setCart(prev => prev.filter(item => item.product.id !== id));
     try {
-      localStorage.setItem(getTenantKey('products', activeCompanyId), JSON.stringify(nextProducts));
-      if (activeCompanyId === DEFAULT_COMPANY_ID) {
+      localStorage.setItem(getTenantKey('products', liveActiveId), JSON.stringify(nextProducts));
+      if (liveActiveId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(nextProducts));
       }
     } catch {}
-    syncStoreToServer(currentCompany, paymentSettings, activeSeller, nextProducts, { forceClear: nextProducts.length === 0, setAsActive: true }).catch(() => {});
+    syncStoreToServer(liveComp, liveSettings, liveSeller, nextProducts, { forceClear: nextProducts.length === 0, setAsActive: true }).catch(() => {});
     showToast('info', 'Produto Removido', `O item "${prod.name}" foi excluído.`);
   };
 
@@ -4129,6 +5020,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Live Refresh for Client Store & Installed App (Strictly isolated per store/company - NEVER fetches /api/store/latest on root /)
   const refreshStoreCatalog = async (): Promise<boolean> => {
     try {
+      if (registrationPendingRef.current && Date.now() - registrationPendingRef.current.timestamp < 5000) {
+        return false;
+      }
+
       const liveComp = currentCompanyRef.current;
       const liveCompId = activeCompanyIdRef.current;
       const liveProds = productsRef.current;
@@ -4136,10 +5031,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const liveSeller = activeSellerRef.current;
 
       const urlParams = typeof window !== 'undefined' ? new URLSearchParams((window.location.search || '').replace(/%26/gi, '&')) : null;
-      const urlLoja = urlParams?.get('loja') || urlParams?.get('empresa') || pathLojaName;
+      const curParts = typeof window !== 'undefined' ? window.location.pathname.split('/').filter(Boolean) : [];
+      const curPathLoja = curParts[0] === 'loja' && curParts[1] ? decodeURIComponent(curParts[1]) : '';
+      const curPathShort = curParts[0] === 'l' && curParts[1] ? decodeURIComponent(curParts[1]) : '';
+      const rawUrlLoja = urlParams?.get('loja') || urlParams?.get('empresa') || curPathLoja;
+      const urlLoja = isPlaceholderCompanyName(rawUrlLoja) ? '' : rawUrlLoja;
       const urlZap = urlParams?.get('zap') || urlParams?.get('cel') || urlParams?.get('celular') || urlParams?.get('whatsapp') || '';
       const cleanUrlZap = urlZap.replace(/\D/g, '');
-      const isRootAppLaunch = !urlLoja && !pathShortCode && cleanUrlZap.length < 8;
+      const isRootAppLaunch = !urlLoja && !curPathShort && cleanUrlZap.length < 8;
       const ownCompanySlug = hasRegisteredCompanyRef.current
         ? (normalizeStoreSlug(liveComp?.slug || liveComp?.name) || liveCompId || '')
         : '';
@@ -4149,19 +5048,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       const targetQuery = urlLoja ? normalizeStoreSlug(urlLoja) : '';
-      const endpoint = pathShortCode
-        ? `/api/short/${encodeURIComponent(pathShortCode)}?t=${Date.now()}`
+      const compIdQuery = (liveCompId && liveCompId !== DEFAULT_COMPANY_ID && (isRootAppLaunch || ownedCompanyIdsRef.current.includes(liveCompId)))
+        ? `&companyId=${encodeURIComponent(liveCompId)}`
+        : '';
+      const endpoint = curPathShort
+        ? `/api/short/${encodeURIComponent(curPathShort)}?t=${Date.now()}`
         : (targetQuery
-            ? `/api/stores/${encodeURIComponent(targetQuery)}?t=${Date.now()}`
+            ? `/api/stores/${encodeURIComponent(targetQuery)}?t=${Date.now()}${compIdQuery}`
             : (cleanUrlZap.length >= 8
                 ? `/api/stores/by-phone/${encodeURIComponent(cleanUrlZap)}?t=${Date.now()}`
-                : `/api/stores/${encodeURIComponent(ownCompanySlug)}?t=${Date.now()}`));
-      const res = await fetch(endpoint, { cache: 'no-store' });
-      const resCt = res.headers.get('content-type') || '';
-      if (res.ok && resCt.includes('application/json')) {
-        const data = await res.json();
-        if (!data || data.isPlaceholder) {
-          if (liveProds && liveProds.length > 0 && liveComp && !isPlaceholderCompanyName(liveComp.name) && (!urlLoja || normalizeStoreSlug(liveComp.name) === normalizeStoreSlug(urlLoja))) {
+                : `/api/stores/${encodeURIComponent(ownCompanySlug)}?t=${Date.now()}${compIdQuery}`));
+      const res = await fetch(endpoint, { cache: 'no-store' }).catch(() => null);
+      const resCt = res?.headers.get('content-type') || '';
+      let data = res && res.ok && resCt.includes('application/json') ? await res.json().catch(() => null) : null;
+
+      if ((!data || data.isPlaceholder) && !curPathShort && cleanUrlZap.length < 8) {
+        const fsSlug = targetQuery || ownCompanySlug;
+        if (fsSlug) {
+          const fsCatalog = await fetchPublicCatalogFromFirestore(fsSlug).catch(() => null);
+          if (fsCatalog) {
+            data = fsCatalog;
+          }
+        }
+      }
+
+      if (data) {
+        if (data.isPlaceholder) {
+          if (liveProds && liveProds.length > 0 && liveComp && !isPlaceholderCompanyName(liveComp.name) && ownedCompanyIdsRef.current.includes(liveCompId) && (!urlLoja || normalizeStoreSlug(liveComp.slug || liveComp.name) === normalizeStoreSlug(urlLoja))) {
             syncStoreToServer(liveComp, liveSettings, liveSeller, liveProds, { setAsActive: isRootAppLaunch }).catch(() => {});
           }
           return false;
@@ -4183,7 +5096,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           cleanSlug: data.cleanSlug,
           companyId: data.company?.id,
           previousSlugs: data.previousSlugs,
-          fromShortCode: Boolean(pathShortCode),
+          fromShortCode: Boolean(curPathShort),
           fromPhone: cleanUrlZap.length >= 8
         });
       }
@@ -4491,15 +5404,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         removeExtendedTrialClient,
         extendTrialForCurrentDevice,
         checkAndApplyClientTrialExtension,
+        checkAndApplyClientTrialExtensionAsync,
+        // Firebase Cloud Admin Auth & Real-Time Stores
+        isFirebaseAdmin,
+        firebaseAdminEmail,
+        signInFirebaseAdmin,
+        signOutFirebaseAdmin,
+        cloudStores,
         // Multi-Company & Infinite Users
         companyName,
         setCompanyName,
         currentCompany,
         companies,
+        ownedCompanyIds,
         hasRegisteredCompany,
+        startFreshNewStore,
         registerMerchantWorkspace,
         createCompany,
         switchCompany,
+        loadCatalogStoreForAdminTest,
         updateCurrentCompany,
         deleteCompany,
         isCompanyModalOpen,

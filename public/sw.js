@@ -1,5 +1,5 @@
-// appvendas Service Worker (PWA) - Version 77 (Real-Time Installed App Updates & Multi-Company Sync)
-const CACHE_NAME = 'appvendas-pwa-v77';
+// appvendas Service Worker (PWA) - Version 88 (Estabilidade da Área Restrita & Firebase Cloud Sync)
+const CACHE_NAME = 'appvendas-pwa-v88';
 const PRECACHE_ASSETS = [
   '/icon.svg',
   '/favicon.ico',
@@ -39,11 +39,11 @@ self.addEventListener('activate', (event) => {
     })
     .then(() => self.clients.claim())
     .then(async () => {
-      // Notify all open client windows that the new SW version 77 is active
+      // Notify all open client windows that the new SW version 81 is active
       try {
         const allClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
         for (const client of allClients) {
-          client.postMessage({ type: 'SW_ACTIVATED', version: 'v77' });
+          client.postMessage({ type: 'SW_ACTIVATED', version: 'v88' });
         }
       } catch (e) {}
     })

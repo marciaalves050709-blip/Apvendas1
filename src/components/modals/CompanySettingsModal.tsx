@@ -25,6 +25,7 @@ import {
   KeyRound
 } from 'lucide-react';
 import { formatCurrency } from '../../utils/pixHelper';
+import { formatPhoneQuick } from '../../utils/shareHelper';
 
 const PRESET_EMOJIS = ['🏪', '🛒', '📦', '🏬', '🍕', '🍔', '☕', '🧴', '👕', '💊', '🥩', '🥖', '🛍️', '🚚', '💎', '⭐'];
 
@@ -201,6 +202,7 @@ export const CompanySettingsModal: React.FC = () => {
     // Switch to edit tab with new company data
     setName(created.name);
     setOwnerName(created.ownerName);
+    setPhone(created.phone || '');
     setSelectedEmoji(created.logoEmoji || '🏪');
     setTab('edit');
     showToast('success', 'Nova Empresa Criada!', `Você agora está gerenciando "${created.name}". Todos os dados e senha são 100% isolados.`);
@@ -421,16 +423,24 @@ export const CompanySettingsModal: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5 flex items-center gap-1.5">
-                    <Phone className="w-3.5 h-3.5 text-emerald-600" />
-                    <span>WhatsApp para Pedidos (com DDD)</span>
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5 flex items-center justify-between gap-1.5">
+                    <span className="flex items-center gap-1.5">
+                      <Phone className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>WhatsApp para Pedidos (com DDD)</span>
+                    </span>
+                    {phone.replace(/\D/g, '').length >= 8 && (
+                      <span className="text-[10px] font-bold text-emerald-700 font-mono">
+                        ✓ {formatPhoneQuick(phone)}
+                      </span>
+                    )}
                   </label>
                   <input
-                    type="password"
-                    placeholder="****************"
+                    type="tel"
+                    inputMode="tel"
+                    placeholder="(00) 00000-0000"
                     value={phone}
                     onChange={e => setPhone(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-medium text-slate-900 outline-none focus:bg-white focus:border-emerald-600 tracking-widest"
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-bold text-slate-900 outline-none focus:bg-white focus:border-emerald-600 tracking-wide"
                   />
                 </div>
               </div>
@@ -644,6 +654,9 @@ export const CompanySettingsModal: React.FC = () => {
                     <span className="text-xs font-mono font-bold text-emerald-800 block mt-0.5">
                       🛒 NOVO PEDIDO - {(name || 'SUA EMPRESA').toUpperCase()}
                     </span>
+                    <span className="text-[11px] font-mono text-slate-600 block mt-1">
+                      Número cadastrado: <strong>{formatPhoneQuick(phone) || 'Não informado'}</strong>
+                    </span>
                   </div>
                 </div>
               </div>
@@ -746,7 +759,7 @@ export const CompanySettingsModal: React.FC = () => {
                             )}
                           </div>
                           <p className="text-xs text-slate-500 truncate mt-0.5">
-                            Dono: <strong>{comp.ownerName || 'Lojista'}</strong> {comp.phone ? '• WhatsApp Protegido (Oculto)' : ''}
+                            Dono: <strong>{comp.ownerName || 'Lojista'}</strong> {comp.phone ? `• WhatsApp: ${formatPhoneQuick(comp.phone)}` : ''}
                           </p>
                           <p className="text-[10px] text-slate-400 font-mono mt-0.5">
                             ID: {comp.id} • Criada em: {new Date(comp.createdAt).toLocaleDateString('pt-BR')}
@@ -880,15 +893,21 @@ export const CompanySettingsModal: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                    WhatsApp para Pedidos
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5 flex items-center justify-between">
+                    <span>WhatsApp para Pedidos</span>
+                    {newPhone.replace(/\D/g, '').length >= 8 && (
+                      <span className="text-[10px] font-bold text-emerald-700 font-mono">
+                        ✓ {formatPhoneQuick(newPhone)}
+                      </span>
+                    )}
                   </label>
                   <input
-                    type="password"
-                    placeholder="****************"
+                    type="tel"
+                    inputMode="tel"
+                    placeholder="(00) 00000-0000"
                     value={newPhone}
                     onChange={e => setNewPhone(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-medium text-slate-900 outline-none focus:bg-white focus:border-emerald-600 tracking-widest"
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-bold text-slate-900 outline-none focus:bg-white focus:border-emerald-600 tracking-wide"
                   />
                 </div>
               </div>

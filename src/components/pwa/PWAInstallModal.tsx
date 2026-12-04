@@ -274,7 +274,7 @@ export const PWAInstallModal: React.FC<PWAInstallModalProps> = ({ isOpen, onClos
     typeof window !== 'undefined' && (
       isGenericSelected
         ? window.location.pathname === '/'
-        : window.location.pathname.toLowerCase().includes(`/loja/${targetSlug.toLowerCase()}`)
+        : decodeURIComponent(window.location.pathname).toLowerCase().replace(/\/+$/, '') === `/loja/${targetSlug.toLowerCase()}`
     );
   const currentSearch = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
   const currentCanal = currentSearch?.get('canal') || '';
@@ -335,7 +335,7 @@ export const PWAInstallModal: React.FC<PWAInstallModalProps> = ({ isOpen, onClos
       }
 
       const res = await install(deviceInstallPageUrl);
-      if (res.success && (res.action === 'prompt' || res.action === 'android_intent')) {
+      if (res.success && res.action === 'prompt') {
         try {
           confetti({
             particleCount: 80,
@@ -343,6 +343,10 @@ export const PWAInstallModal: React.FC<PWAInstallModalProps> = ({ isOpen, onClos
             origin: { y: 0.6 }
           });
         } catch {}
+        onClose();
+        return;
+      }
+      if (res.success && res.action === 'android_intent') {
         onClose();
         return;
       }
@@ -356,6 +360,36 @@ export const PWAInstallModal: React.FC<PWAInstallModalProps> = ({ isOpen, onClos
     } catch {
       setInstallFeedback('Use o botão "Copiar Link" abaixo e abra no Chrome/Safari, ou toque nos 3 pontinhos (⋮) -> "Instalar aplicativo".');
     }
+  };
+
+  const handleIOSShareInstall = async () => {
+    triggerSyncBackground();
+    setInstallFeedback('');
+
+    const shareUrl = typeof window !== 'undefined' ? window.location.href : deviceInstallPageUrl;
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: displayBrandName,
+          url: shareUrl
+        });
+        setInstallFeedback(
+          'No menu do iPhone que abriu, role para cima e toque em "Adicionar à Tela de Início" (+) e depois em "Adicionar". Se essa opção não aparecer no menu de compartilhamento, toque direto no ícone Compartilhar [↑] na barra inferior do Safari.'
+        );
+        return;
+      } catch (err: any) {
+        if (err?.name === 'AbortError') {
+          setInstallFeedback(
+            'Para concluir a instalação no iPhone: toque no ícone Compartilhar [↑] na barra do Safari, role até "Adicionar à Tela de Início" (+) e toque em "Adicionar".'
+          );
+          return;
+        }
+      }
+    }
+
+    setInstallFeedback(
+      'Toque diretamente no ícone Compartilhar [↑] na barra inferior do Safari (ou canto superior no Chrome) -> "Adicionar à Tela de Início" (+) -> "Adicionar".'
+    );
   };
 
   const handleOpenBrowserTab = () => {
@@ -660,12 +694,21 @@ export const PWAInstallModal: React.FC<PWAInstallModalProps> = ({ isOpen, onClos
                         ? `Instalar ${displayBrandName} no ${iosBrowser === 'chrome' ? 'Chrome' : 'Edge'} (iPhone)`
                         : `Instalar ${displayBrandName} no Safari (iPhone)`}
                     </h4>
-                    <p className="text-[10px] text-blue-100">
-                      {sameCompanyAndChannel && !isIframe && !isInAppBrowser
-                        ? 'Página oficial da empresa pronta na barra do navegador!'
-                        : 'Já no Safari, siga os 3 toques abaixo:'}
+                    <p className="text-[11px] text-blue-100 leading-snug">
+                      No iPhone, a Apple exige confirmar pelo menu <strong>Compartilhar [↑]</strong> → <strong>Adicionar à Tela de Início</strong>.
                     </p>
                   </div>
+
+                  {!needsPagePreparationOnIOS && (
+                    <button
+                      type="button"
+                      onClick={handleIOSShareInstall}
+                      className="w-full py-3.5 px-4 bg-gradient-to-r from-blue-600 to-indigo-700 hover:from-blue-700 hover:to-indigo-800 active:scale-95 text-white font-black rounded-2xl text-xs flex items-center justify-center gap-2 cursor-pointer transition-all shadow-lg shadow-blue-600/30"
+                    >
+                      <Share className="w-4 h-4 text-blue-100" />
+                      <span>Abrir Menu Compartilhar [↑] para Instalar</span>
+                    </button>
+                  )}
 
                   <div className="p-3 bg-slate-50 border border-slate-200 rounded-2xl text-xs space-y-2 text-left">
                     <div className="space-y-2 text-slate-700 text-[11px]">
@@ -674,7 +717,7 @@ export const PWAInstallModal: React.FC<PWAInstallModalProps> = ({ isOpen, onClos
                         <span>
                           {iosBrowser === 'chrome' || iosBrowser === 'edge'
                             ? <>Toque no ícone <strong>Compartilhar [↑]</strong> no <strong>canto superior direito</strong> da barra de endereço.</>
-                            : <>Toque em <strong>Compartilhar [↑]</strong> na barra inferior do Safari (se não aparecer, toque em <strong>•••</strong> no canto inferior e depois em <strong>Compartilhar [↑]</strong>).</>}
+                            : <>Toque no botão <strong>Compartilhar [↑]</strong> na barra inferior do Safari (se não aparecer, toque em <strong>•••</strong> no canto inferior e depois em <strong>Compartilhar [↑]</strong>).</>}
                         </span>
                       </div>
                       <div className="flex items-start gap-2 bg-white p-2.5 rounded-xl border border-slate-200">
@@ -683,24 +726,17 @@ export const PWAInstallModal: React.FC<PWAInstallModalProps> = ({ isOpen, onClos
                       </div>
                       <div className="flex items-start gap-2 bg-white p-2.5 rounded-xl border border-slate-200">
                         <span className="w-6 h-6 rounded-lg bg-emerald-600 text-white font-black flex items-center justify-center text-xs shrink-0">3</span>
-                        <span>Confirme em <strong>"Adicionar"</strong> no canto superior direito. O app da loja será criado na tela do iPhone!</span>
+                        <span>Toque em <strong>"Adicionar"</strong> no canto superior direito. O ícone de <strong>{displayBrandName}</strong> será criado na tela do iPhone!</span>
                       </div>
                     </div>
                   </div>
 
                   <button
                     type="button"
-                    onClick={() => {
-                      triggerSyncBackground();
-                      try {
-                        confetti({ particleCount: 80, spread: 80, origin: { y: 0.5 } });
-                      } catch {}
-                      onClose();
-                    }}
-                    className="w-full py-3 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-black rounded-xl text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-md active:scale-95"
+                    onClick={onClose}
+                    className="w-full py-2.5 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                   >
-                    <CheckCircle2 className="w-4 h-4 text-emerald-200" />
-                    <span>Pronto, Já Adicionei à Tela de Início!</span>
+                    <span>Fechar</span>
                   </button>
                 </div>
               ) : (

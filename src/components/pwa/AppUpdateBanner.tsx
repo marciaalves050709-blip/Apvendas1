@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { RefreshCw, X, Sparkles } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 
-import { CLIENT_APP_VERSION } from '../../config/version';
+import { CLIENT_APP_VERSION, isVersionNewer } from '../../config/version';
 
 const CLIENT_BUILD_VER = CLIENT_APP_VERSION;
 
@@ -27,10 +27,10 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({ onOpenUpdateMo
     const handleUpdateAvailable = (ev: Event) => {
       const customEv = ev as CustomEvent<{ version?: string }>;
       const incomingVer = String(customEv?.detail?.version || '').replace(/^v/i, '').trim();
-      if (!incomingVer || incomingVer !== CLIENT_BUILD_VER) {
-        if (incomingVer) setAvailableVersion(incomingVer);
+      if (isVersionNewer(incomingVer, CLIENT_BUILD_VER)) {
+        setAvailableVersion(incomingVer);
         setUpdateAvailable(true);
-        setDismissed(Boolean(incomingVer && dismissedVer === incomingVer));
+        setDismissed(Boolean(dismissedVer === incomingVer));
       }
     };
 
@@ -45,7 +45,7 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({ onOpenUpdateMo
       .then((data) => {
         if (data?.version) {
           const serverVer = String(data.version).replace(/^v/i, '').trim();
-          if (serverVer && serverVer !== CLIENT_BUILD_VER) {
+          if (isVersionNewer(serverVer, CLIENT_BUILD_VER)) {
             setAvailableVersion(serverVer);
             setUpdateAvailable(true);
             setDismissed(dismissedVer === serverVer);

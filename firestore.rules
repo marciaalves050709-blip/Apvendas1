@@ -1,0 +1,411 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Default-Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened Global Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSlug(slug) {
+      return slug is string && slug.size() >= 1 && slug.size() <= 100 && slug.matches('^[a-z0-9\\-]+$');
+    }
+
+    function isValidToken(token) {
+      return token is string && token.size() >= 16 && token.size() <= 128 && token.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (request.auth.token.email == 'marciaalves050709@gmail.com' && request.auth.token.email_verified == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidPhoneList(phones) {
+      return phones is list && phones.size() <= 20 && (phones.size() == 0 || (phones[0] is string && phones[0].size() >= 8 && phones[0].size() <= 30));
+    }
+
+    function isValidSubscriptionMap(sub) {
+      return sub is map &&
+        sub.keys().hasAll(['isSubscribed']) &&
+        sub.keys().hasOnly([
+          'isSubscribed',
+          'trialStartDate',
+          'trialDurationDays',
+          'subscriptionExpiresAt',
+          'planName',
+          'activatedAt',
+          'lastPaymentRef',
+          'isTestBlockMode'
+        ]) &&
+        sub.isSubscribed is bool &&
+        (!('trialStartDate' in sub) || isValidString(sub.trialStartDate, 0, 50)) &&
+        (!('trialDurationDays' in sub) || (sub.trialDurationDays is int && sub.trialDurationDays >= 0 && sub.trialDurationDays <= 3650)) &&
+        (!('subscriptionExpiresAt' in sub) || isValidString(sub.subscriptionExpiresAt, 0, 50)) &&
+        (!('planName' in sub) || isValidString(sub.planName, 0, 120)) &&
+        (!('activatedAt' in sub) || isValidString(sub.activatedAt, 0, 50)) &&
+        (!('lastPaymentRef' in sub) || isValidString(sub.lastPaymentRef, 0, 120)) &&
+        (!('isTestBlockMode' in sub) || sub.isTestBlockMode is bool);
+    }
+
+    function isValidStore(data) {
+      return data is map &&
+        data.keys().hasAll([
+          'companyId',
+          'slug',
+          'companyName',
+          'ownerToken',
+          'registeredPhones',
+          'products',
+          'productsCount',
+          'subscriptionStatus',
+          'hasPassword',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'companyId',
+          'slug',
+          'companyName',
+          'ownerName',
+          'phone',
+          'registeredPhones',
+          'logoEmoji',
+          'category',
+          'ownerToken',
+          'merchantWhatsapp',
+          'pixKey',
+          'pixKeyType',
+          'receivingBank',
+          'merchantCity',
+          'activeSeller',
+          'sellers',
+          'products',
+          'productsCount',
+          'subscriptionStatus',
+          'hasPassword',
+          'sourceOrigin',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.companyId) &&
+        isValidSlug(data.slug) &&
+        isValidString(data.companyName, 1, 120) &&
+        (!('ownerName' in data) || isValidString(data.ownerName, 0, 100)) &&
+        (!('phone' in data) || isValidString(data.phone, 0, 30)) &&
+        isValidPhoneList(data.registeredPhones) &&
+        (!('logoEmoji' in data) || isValidString(data.logoEmoji, 0, 16)) &&
+        (!('category' in data) || isValidString(data.category, 0, 80)) &&
+        isValidToken(data.ownerToken) &&
+        (!('merchantWhatsapp' in data) || isValidString(data.merchantWhatsapp, 0, 30)) &&
+        (!('pixKey' in data) || isValidString(data.pixKey, 0, 120)) &&
+        (!('pixKeyType' in data) || isValidString(data.pixKeyType, 0, 20)) &&
+        (!('receivingBank' in data) || isValidString(data.receivingBank, 0, 40)) &&
+        (!('merchantCity' in data) || isValidString(data.merchantCity, 0, 60)) &&
+        (!('activeSeller' in data) || data.activeSeller == null || data.activeSeller is map) &&
+        (!('sellers' in data) || (data.sellers is list && data.sellers.size() <= 20 && (data.sellers.size() == 0 || data.sellers[0] is map))) &&
+        data.products is list &&
+        data.products.size() <= 300 &&
+        (data.products.size() == 0 || data.products[0] is map) &&
+        data.productsCount is int &&
+        data.productsCount >= 0 &&
+        data.productsCount <= 300 &&
+        isValidSubscriptionMap(data.subscriptionStatus) &&
+        data.hasPassword is bool &&
+        (!('sourceOrigin' in data) || isValidString(data.sourceOrigin, 0, 120)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPublicCatalog(data) {
+      return data is map &&
+        data.keys().hasAll([
+          'companyId',
+          'slug',
+          'companyName',
+          'ownerToken',
+          'products',
+          'productsCount',
+          'hasPassword',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'companyId',
+          'slug',
+          'companyName',
+          'ownerToken',
+          'logoEmoji',
+          'category',
+          'merchantWhatsapp',
+          'pixKey',
+          'pixKeyType',
+          'receivingBank',
+          'merchantCity',
+          'activeSeller',
+          'sellers',
+          'products',
+          'productsCount',
+          'hasPassword',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.companyId) &&
+        isValidSlug(data.slug) &&
+        isValidString(data.companyName, 1, 120) &&
+        isValidToken(data.ownerToken) &&
+        (!('logoEmoji' in data) || isValidString(data.logoEmoji, 0, 16)) &&
+        (!('category' in data) || isValidString(data.category, 0, 80)) &&
+        (!('merchantWhatsapp' in data) || isValidString(data.merchantWhatsapp, 0, 30)) &&
+        (!('pixKey' in data) || isValidString(data.pixKey, 0, 120)) &&
+        (!('pixKeyType' in data) || isValidString(data.pixKeyType, 0, 20)) &&
+        (!('receivingBank' in data) || isValidString(data.receivingBank, 0, 40)) &&
+        (!('merchantCity' in data) || isValidString(data.merchantCity, 0, 60)) &&
+        (!('activeSeller' in data) || data.activeSeller == null || data.activeSeller is map) &&
+        (!('sellers' in data) || (data.sellers is list && data.sellers.size() <= 20 && (data.sellers.size() == 0 || data.sellers[0] is map))) &&
+        data.products is list &&
+        data.products.size() <= 300 &&
+        (data.products.size() == 0 || data.products[0] is map) &&
+        data.productsCount is int &&
+        data.productsCount >= 0 &&
+        data.productsCount <= 300 &&
+        data.hasPassword is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidExtendedTrial(data) {
+      return data is map &&
+        data.keys().hasAll([
+          'id',
+          'clientName',
+          'clientPhone',
+          'extendedAt',
+          'expiresAt',
+          'daysAdded',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'clientName',
+          'clientPhone',
+          'extendedAt',
+          'expiresAt',
+          'daysAdded',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidString(data.clientName, 1, 120) &&
+        isValidString(data.clientPhone, 8, 30) &&
+        isValidString(data.extendedAt, 10, 40) &&
+        isValidString(data.expiresAt, 10, 40) &&
+        data.daysAdded is int &&
+        data.daysAdded >= 1 &&
+        data.daysAdded <= 365 &&
+        data.status in ['ACTIVE', 'EXPIRED'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTrialClaim(data) {
+      return data is map &&
+        data.keys().hasAll([
+          'clientName',
+          'expiresAt',
+          'daysAdded',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'clientName',
+          'expiresAt',
+          'daysAdded',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidString(data.clientName, 1, 120) &&
+        isValidString(data.expiresAt, 10, 40) &&
+        data.daysAdded is int &&
+        data.daysAdded >= 1 &&
+        data.daysAdded <= 365 &&
+        data.status in ['ACTIVE', 'EXPIRED'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminUser(data) {
+      return data is map &&
+        data.keys().hasAll(['email', 'createdAt']) &&
+        data.keys().hasOnly(['email', 'createdAt']) &&
+        isValidString(data.email, 3, 160) &&
+        data.createdAt is timestamp;
+    }
+
+    // Health-check document used at app startup
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow list, write: if false;
+    }
+
+    // Merchant stores & phone registry (PII-protected: strictly Admin-readable)
+    match /stores/{storeId} {
+      allow get: if isAdmin() && isValidId(storeId);
+      allow list: if isAdmin();
+      allow create: if isValidId(storeId) &&
+        isValidStore(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(storeId) &&
+        isValidStore(incoming()) &&
+        incoming().companyId == existing().companyId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            incoming().ownerToken == existing().ownerToken &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'slug',
+              'companyName',
+              'ownerName',
+              'phone',
+              'registeredPhones',
+              'logoEmoji',
+              'category',
+              'merchantWhatsapp',
+              'pixKey',
+              'pixKeyType',
+              'receivingBank',
+              'merchantCity',
+              'activeSeller',
+              'sellers',
+              'products',
+              'productsCount',
+              'subscriptionStatus',
+              'hasPassword',
+              'sourceOrigin',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(storeId);
+    }
+
+    // Public Storefront Catalogs (Direct get() by slug; list queries forbidden)
+    match /publicCatalogs/{slug} {
+      allow get: if isValidSlug(slug);
+      allow list: if false;
+      allow create: if isValidSlug(slug) &&
+        isValidPublicCatalog(incoming()) &&
+        incoming().slug == slug &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidSlug(slug) &&
+        isValidPublicCatalog(incoming()) &&
+        incoming().slug == slug &&
+        incoming().companyId == existing().companyId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            incoming().ownerToken == existing().ownerToken &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'companyName',
+              'logoEmoji',
+              'category',
+              'merchantWhatsapp',
+              'pixKey',
+              'pixKeyType',
+              'receivingBank',
+              'merchantCity',
+              'activeSeller',
+              'sellers',
+              'products',
+              'productsCount',
+              'hasPassword',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidSlug(slug);
+    }
+
+    // Admin-granted +2 day trial extensions
+    match /extendedTrials/{trialId} {
+      allow get: if isAdmin() && isValidId(trialId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(trialId) &&
+        isValidExtendedTrial(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(trialId) &&
+        isValidExtendedTrial(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(trialId);
+    }
+
+    // Single-document phone-keyed lookup for blocked users checking +2 day unlock
+    match /trialClaims/{phoneKey} {
+      allow get: if isValidId(phoneKey);
+      allow list: if false;
+      allow create: if isAdmin() &&
+        isValidId(phoneKey) &&
+        isValidTrialClaim(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(phoneKey) &&
+        isValidTrialClaim(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(phoneKey);
+    }
+
+    // Admin registry
+    match /admins/{userId} {
+      allow get: if isAdmin() && isValidId(userId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(userId) &&
+        isValidAdminUser(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(userId) &&
+        isValidAdminUser(incoming()) &&
+        incoming().createdAt == existing().createdAt;
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+  }
+}

@@ -5,7 +5,15 @@ import { formatCurrency, generatePixPayload, BANKS_LIST, sounds } from '../../ut
 import { getProductImage, CATEGORY_EMOJIS, ALL_ACTIVITY_CATEGORIES } from '../../utils/productImages';
 import QRCode from 'qrcode';
 import { AdminShareTestPanel } from '../subscription/AdminShareTestPanel';
-import { getPublicShareOrigin } from '../../utils/shareHelper';
+import {
+  foldSearchText,
+  getPublicShareOrigin,
+  getPeerAIStudioOrigin,
+  formatPhoneQuick,
+  phoneContainsQuery,
+  normalizePhoneDigits,
+  classifyStorePaymentStatus
+} from '../../utils/shareHelper';
 import { 
   Building2, 
   Lock, 
@@ -69,10 +77,15 @@ export const CompanyManagementView: React.FC = () => {
     sellers,
     setIsSellerWhatsappModalOpen,
     currentCompany,
+    companies,
+    loadCatalogStoreForAdminTest,
     updateCurrentCompany,
     openShareModal,
     isMasterAdmin,
-    isAdmin
+    isAdmin,
+    isFirebaseAdmin,
+    signInFirebaseAdmin,
+    cloudStores
   } = useApp();
 
   // Active Sub-tab inside Company Area: 'costs' | 'suppliers' | 'pix-whatsapp' | 'extend-trial' | 'security' | 'admin-share-test'
@@ -81,8 +94,72 @@ export const CompanyManagementView: React.FC = () => {
   // Extend Trial for Client state
   const [newClientName, setNewClientName] = useState('');
   const [newClientPhone, setNewClientPhone] = useState('');
+  const [trialClientSearch, setTrialClientSearch] = useState('');
+  const [trialServerStores, setTrialServerStores] = useState<any[]>([]);
+  const [trialServerExtended, setTrialServerExtended] = useState<any[]>([]);
+  const [isSearchingTrialServer, setIsSearchingTrialServer] = useState(false);
   const [lastLiberatedClient, setLastLiberatedClient] = useState<any>(null);
   const [copiedClientId, setCopiedClientId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const q = trialClientSearch.trim();
+    const qDigits = q.replace(/\D/g, '');
+    const qFold = foldSearchText(q);
+    if (qFold.length < 2 && qDigits.length < 3) {
+      setTrialServerStores([]);
+      setTrialServerExtended([]);
+      setIsSearchingTrialServer(false);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setIsSearchingTrialServer(true);
+      try {
+        const peerOrigin = getPeerAIStudioOrigin();
+        const origins = peerOrigin ? ['', peerOrigin] : [''];
+        const results = await Promise.allSettled(
+          origins.map((orig) =>
+            fetch(`${orig}/api/admin/stores-search?q=${encodeURIComponent(q)}&t=${Date.now()}`, {
+              cache: 'no-store',
+              signal: AbortSignal.timeout(2500)
+            }).then((r) => (r.ok && (r.headers.get('content-type') || '').includes('application/json') ? r.json() : null))
+          )
+        );
+        if (cancelled) return;
+        const collectedStores: any[] = [];
+        const collectedExt: any[] = [];
+        const seenSlug = new Set<string>();
+        for (const r of results) {
+          if (r.status === 'fulfilled' && r.value) {
+            if (Array.isArray(r.value.stores)) {
+              for (const st of r.value.stores) {
+                const key = `${st.company?.id || ''}::${st.slug || ''}`;
+                if (!seenSlug.has(key)) {
+                  seenSlug.add(key);
+                  collectedStores.push(st);
+                }
+              }
+            }
+            if (Array.isArray(r.value.extendedClients)) {
+              collectedExt.push(...r.value.extendedClients);
+            }
+          }
+        }
+        setTrialServerStores(collectedStores);
+        setTrialServerExtended(collectedExt);
+      } catch {
+        // ignore offline errors
+      } finally {
+        if (!cancelled) setIsSearchingTrialServer(false);
+      }
+    }, 200);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [trialClientSearch]);
 
   // Pix & WhatsApp Configuration state for the Company
   const [pixKeyInput, setPixKeyInput] = useState(activeSeller?.pixKey || paymentSettings.pixKey || '');
@@ -374,20 +451,50 @@ export const CompanyManagementView: React.FC = () => {
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="font-black text-xs sm:text-sm text-white truncate">
-                Área da Empresa: Fornecedores & Custos de Venda
+                Área da Empresa: {currentCompany?.name || 'Minha Loja'}
               </span>
               <span className="px-2 py-0.5 bg-amber-500/20 border border-amber-400/40 text-amber-300 text-[10px] font-black uppercase rounded-md tracking-wider">
                 Área Confidencial
               </span>
             </div>
-            <p className="text-[10px] text-slate-300 truncate">
-              O cliente não tem acesso a esta tela. Informações de custo e fornecedor são estritamente sigilosas.
-            </p>
+            <div className="flex items-center gap-2 flex-wrap">
+              <p className="text-[10px] text-slate-300 truncate">
+                Custos, fornecedores e testes da empresa protegidos por senha.
+              </p>
+              <button
+                type="button"
+                onClick={() => setActiveSubTab('pix-whatsapp')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 hover:bg-emerald-500/30 text-[10px] font-mono font-bold cursor-pointer transition-colors"
+                title="Clique para conferir ou editar o WhatsApp cadastrado"
+              >
+                <Phone className="w-3 h-3 text-emerald-300 shrink-0" />
+                <span>
+                  WhatsApp: {formatPhoneQuick(activeSeller?.whatsapp || paymentSettings.merchantWhatsapp || currentCompany?.phone) || 'Não cadastrado (Clique para definir)'}
+                </span>
+              </button>
+            </div>
           </div>
         </div>
 
-        {/* Actions: Divulgar, Edit Pix & Lock Back to Client Sales Area */}
+        {/* Actions: Área de Teste Admin, Divulgar, Edit Pix & Lock Back to Client Sales Area */}
         <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          {(isMasterAdmin || isAdmin) && (
+            <button
+              type="button"
+              onClick={() => setActiveSubTab('admin-share-test')}
+              className={`px-3.5 py-2 active:scale-95 rounded-xl text-xs font-black uppercase tracking-wider shadow-md transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
+                activeSubTab === 'admin-share-test'
+                  ? 'bg-cyan-400 text-slate-950'
+                  : 'bg-cyan-600 hover:bg-cyan-500 text-white'
+              }`}
+              title="Testar todas as empresas, números de celular e produtos na Área Restrita"
+            >
+              <FlaskConical className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Pesquisar Empresa (Teste)</span>
+              <span className="sm:hidden">Pesquisar</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => openShareModal(currentCompany)}
@@ -563,7 +670,7 @@ export const CompanyManagementView: React.FC = () => {
             }`}
           >
             <FlaskConical className="w-4 h-4 text-cyan-600" />
-            <span>Teste Admin (Celular &amp; Link)</span>
+            <span>Pesquisar Empresa &amp; Produtos</span>
           </button>
         )}
       </div>
@@ -845,7 +952,7 @@ export const CompanyManagementView: React.FC = () => {
                         {sup.phone && (
                           <p className="flex items-center gap-1.5 text-[11px]">
                             <Phone className="w-3.5 h-3.5 text-emerald-600" />
-                            <span>WhatsApp: <strong>Protegido (Oculto)</strong></span>
+                            <span>WhatsApp: <strong className="font-mono text-slate-900">{formatPhoneQuick(sup.phone)}</strong></span>
                           </p>
                         )}
                         {sup.email && (
@@ -1072,17 +1179,20 @@ export const CompanyManagementView: React.FC = () => {
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1 flex items-center justify-between">
+                      <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1 flex items-center justify-between gap-2">
                         <span>Número do WhatsApp *</span>
-                        <span className="text-[10px] text-slate-400">com DDD</span>
+                        <span className="text-[10px] text-emerald-700 font-bold">
+                          {whatsappInput.replace(/\D/g, '').length >= 8 ? `✓ ${formatPhoneQuick(whatsappInput)}` : 'com DDD'}
+                        </span>
                       </label>
                       <input
-                        type="password"
+                        type="tel"
+                        inputMode="tel"
                         required
-                        placeholder="****************"
+                        placeholder="(00) 00000-0000"
                         value={whatsappInput}
                         onChange={e => setWhatsappInput(e.target.value)}
-                        className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-bold text-slate-900 outline-none focus:bg-white focus:border-emerald-600 shadow-2xs tracking-widest"
+                        className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-bold text-slate-900 outline-none focus:bg-white focus:border-emerald-600 shadow-2xs tracking-wide"
                       />
                     </div>
 
@@ -1138,6 +1248,9 @@ export const CompanyManagementView: React.FC = () => {
                       <div className="text-center">
                         <p className="text-xs font-black text-slate-900">
                           {merchantNameInput || currentCompany?.name || 'Minha Empresa'}
+                        </p>
+                        <p className="text-[11px] text-emerald-800 font-mono font-bold mt-1">
+                          WhatsApp: {formatPhoneQuick(whatsappInput) || 'Não cadastrado'}
                         </p>
                         <p className="text-[11px] text-slate-500 font-mono mt-0.5">
                           Chave: <strong>**************** (Protegida)</strong>
@@ -1248,12 +1361,13 @@ export const CompanyManagementView: React.FC = () => {
                       Celular / WhatsApp do Cliente *
                     </label>
                     <input
-                      type="password"
+                      type="tel"
+                      inputMode="tel"
                       required
-                      placeholder="****************"
+                      placeholder="(00) 00000-0000"
                       value={newClientPhone}
                       onChange={(e) => setNewClientPhone(e.target.value)}
-                      className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-mono font-bold text-slate-900 outline-none focus:border-emerald-600 shadow-2xs tracking-widest"
+                      className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-mono font-bold text-slate-900 outline-none focus:border-emerald-600 shadow-2xs tracking-wide"
                     />
                   </div>
                 </div>
@@ -1282,7 +1396,9 @@ export const CompanyManagementView: React.FC = () => {
                       <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
                       <div>
                         <span className="text-xs font-black text-slate-900">{lastLiberatedClient.clientName}</span>
-                        <span className="text-[11px] text-emerald-800 block font-mono">WhatsApp Vinculado (Oculto)</span>
+                        <span className="text-[11px] text-emerald-800 block font-mono font-bold">
+                          WhatsApp: {formatPhoneQuick(lastLiberatedClient.clientPhone)}
+                        </span>
                       </div>
                     </div>
                     <span className="px-2 py-0.5 bg-emerald-200 text-emerald-900 text-[10px] font-bold rounded-md">
@@ -1328,102 +1444,302 @@ export const CompanyManagementView: React.FC = () => {
               )}
             </div>
 
-            {/* Lista Completa de Clientes Liberados */}
+            {/* Pesquisa sob demanda de liberação (sem listagem automática de WhatsApp ou empresas) */}
             <div className="bg-white rounded-3xl border border-slate-200 p-5 shadow-2xs space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-2">
-                  <UserCheck className="w-4 h-4 text-emerald-600" />
+                  <Search className="w-4 h-4 text-indigo-600" />
                   <h4 className="font-bold text-xs uppercase tracking-wider text-slate-700">
-                    Clientes Liberados no Sistema ({extendedTrialClients.length})
+                    Consultar Liberação por Nome ou Celular
                   </h4>
                 </div>
-                <span className="text-[11px] text-slate-400">
-                  Total de permissões ativas
-                </span>
+                {trialClientSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setTrialClientSearch('')}
+                    className="text-[11px] font-bold text-slate-500 hover:text-slate-800 cursor-pointer"
+                  >
+                    Limpar busca
+                  </button>
+                )}
               </div>
 
-              {extendedTrialClients.length === 0 ? (
-                <div className="py-8 text-center text-slate-400 text-xs border border-dashed border-slate-200 rounded-2xl">
-                  Nenhum cliente liberado ainda. Preencha o formulário acima para liberar +2 dias de teste.
-                </div>
-              ) : (
-                <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-                  {extendedTrialClients.map((client) => {
-                    const isCopied = copiedClientId === client.id;
-                    const expDate = new Date(client.expiresAt);
-                    const isStillActive = expDate.getTime() > Date.now();
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="search"
+                  inputMode="text"
+                  enterKeyHint="search"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  value={trialClientSearch}
+                  onChange={(e) => setTrialClientSearch(e.target.value)}
+                  placeholder="Digite o nome da empresa/cliente ou celular..."
+                  className="w-full pl-9 pr-16 py-2 bg-slate-50 border border-slate-200 focus:border-indigo-500 rounded-xl text-xs font-semibold text-slate-900 outline-none"
+                />
+                {isSearchingTrialServer && (
+                  <span className="text-[10px] font-bold text-indigo-600 absolute right-3 top-1/2 -translate-y-1/2 animate-pulse">
+                    Buscando...
+                  </span>
+                )}
+              </div>
 
-                    return (
-                      <div
-                        key={client.id}
-                        className="p-3 bg-slate-50 border border-slate-200 rounded-2xl flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-bold text-slate-900 truncate">{client.clientName}</span>
-                            <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                              isStillActive ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
-                            }`}>
-                              {isStillActive ? 'Ativo' : 'Expirado'}
+              {(() => {
+                const q = trialClientSearch.trim();
+                const qDigits = q.replace(/\D/g, '');
+                const qFold = foldSearchText(q);
+                if (qFold.length < 2 && qDigits.length < 3) {
+                  return (
+                    <p className="text-[11px] text-slate-400">
+                      Nenhuma listagem exibida automaticamente. Digite ao menos 2 letras ou 3 números do celular para consultar qualquer empresa ou número cadastrado (inclusive após os 2 dias de teste).
+                    </p>
+                  );
+                }
+
+                // Merge local + server extended trial clients
+                const extMap = new Map<string, any>();
+                for (const c of [...extendedTrialClients, ...trialServerExtended]) {
+                  if (!c) continue;
+                  const cName = String(c.clientName || c.name || 'Cliente');
+                  const cPhone = String(c.clientPhone || c.phone || '');
+                  const key = normalizePhoneDigits(cPhone) || foldSearchText(cName) || String(c.id || '');
+                  if (key && !extMap.has(key)) {
+                    extMap.set(key, { ...c, clientName: cName, clientPhone: cPhone });
+                  }
+                }
+                const extMatches = Array.from(extMap.values()).filter((c) => {
+                  const nameMatch = qFold.length >= 2 && foldSearchText(c.clientName).includes(qFold);
+                  const phoneMatch = qDigits.length >= 3 && phoneContainsQuery(c.clientPhone, qDigits);
+                  return nameMatch || phoneMatch;
+                });
+
+                // Also search local + server stores (including unpaid & expired 2-day trial companies)
+                const localStoreCandidates: any[] = [];
+                try {
+                  const storedRaw = localStorage.getItem('appvendas_companies_list_v1');
+                  const parsedList = storedRaw ? JSON.parse(storedRaw) : [];
+                  const allLocal = [...(companies || []), ...(Array.isArray(parsedList) ? parsedList : [])];
+                  const seenIds = new Set<string>();
+                  for (const comp of allLocal) {
+                    if (!comp?.id || seenIds.has(comp.id)) continue;
+                    seenIds.add(comp.id);
+                    let compSettings: any = {};
+                    let compProds: any[] = [];
+                    let compSub: any = null;
+                    try {
+                      const rs = localStorage.getItem(`tenant_${comp.id}_payment_settings`);
+                      if (rs) compSettings = JSON.parse(rs);
+                      const rp = localStorage.getItem(`tenant_${comp.id}_products`);
+                      if (rp) compProds = JSON.parse(rp);
+                      const rsub = localStorage.getItem(`appvendas_company_${comp.id}_subscription`);
+                      if (rsub) compSub = JSON.parse(rsub);
+                    } catch {}
+                    const phones = [
+                      comp.phone,
+                      compSettings?.merchantWhatsapp,
+                      ...(Array.isArray(compSettings?.sellers) ? compSettings.sellers.map((s: any) => s?.whatsapp) : [])
+                    ]
+                      .map((p) => normalizePhoneDigits(p))
+                      .filter((p) => p.length >= 8);
+                    localStoreCandidates.push({
+                      slug: comp.slug || foldSearchText(comp.name).replace(/\s+/g, '-'),
+                      company: comp,
+                      paymentSettings: compSettings,
+                      products: Array.isArray(compProds) ? compProds : [],
+                      registeredPhones: Array.from(new Set(phones)),
+                      subscriptionStatus: compSub
+                    });
+                  }
+                } catch {}
+
+                const mergedStoreMap = new Map<string, any>();
+                for (const st of [...cloudStores, ...trialServerStores, ...localStoreCandidates]) {
+                  if (!st) continue;
+                  const stName = st.company?.name || st.storeName || st.slug || '';
+                  const stPhones: string[] = Array.isArray(st.registeredPhones) ? st.registeredPhones : [];
+                  if (!stName && stPhones.length === 0) continue;
+                  const key = `${st.company?.id || ''}::${st.slug || foldSearchText(stName)}`;
+                  if (!mergedStoreMap.has(key)) mergedStoreMap.set(key, st);
+                }
+                const storeMatches = Array.from(mergedStoreMap.values()).filter((st) => {
+                  const names = [st.company?.name, st.paymentSettings?.merchantName, st.company?.ownerName]
+                    .map(foldSearchText)
+                    .filter(Boolean);
+                  const nameMatch = qFold.length >= 2 && names.some((n) => n.includes(qFold));
+                  const phones = [
+                    ...(Array.isArray(st.registeredPhones) ? st.registeredPhones : []),
+                    st.company?.phone || '',
+                    st.paymentSettings?.merchantWhatsapp || ''
+                  ].filter(Boolean);
+                  const phoneMatch = qDigits.length >= 3 && phones.some((p) => phoneContainsQuery(p, qDigits));
+                  return nameMatch || phoneMatch;
+                });
+
+                if (extMatches.length === 0 && storeMatches.length === 0) {
+                  return (
+                    <div className="py-5 text-center text-slate-400 text-xs border border-dashed border-slate-200 rounded-2xl space-y-2">
+                      <p>
+                        {isSearchingTrialServer
+                          ? `Pesquisando cadastros para "${q}"...`
+                          : `Nenhuma empresa ou liberação encontrada para "${q}".`}
+                      </p>
+                      {!isFirebaseAdmin && (isMasterAdmin || isAdmin) && (
+                        <button
+                          type="button"
+                          onClick={() => void signInFirebaseAdmin()}
+                          className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-[11px] font-black cursor-pointer"
+                        >
+                          Conectar Nuvem Google para buscar cadastros do Instagram
+                        </button>
+                      )}
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
+                    {storeMatches.map((st) => {
+                      const cls = classifyStorePaymentStatus(st);
+                      const primaryPhone = st.registeredPhones?.[0] || st.company?.phone || st.paymentSettings?.merchantWhatsapp || '';
+                      const prodCount = Array.isArray(st.products) ? st.products.length : (st.productsCount || 0);
+                      return (
+                        <div
+                          key={`tr-store-${st.company?.id || st.slug}`}
+                          className="p-3 bg-indigo-50/70 border border-indigo-200 rounded-2xl flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs font-black text-slate-900 truncate">{st.company?.name || st.slug}</span>
+                              <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                cls.isUnpaid ? 'bg-rose-100 text-rose-800' : 'bg-emerald-100 text-emerald-800'
+                              }`}>
+                                {cls.label}
+                              </span>
+                              <span className="px-2 py-0.5 rounded bg-white text-slate-700 border border-slate-200 text-[10px] font-bold">
+                                {prodCount} produtos
+                              </span>
+                            </div>
+                            <span className="text-[11px] text-slate-700 font-mono font-semibold block mt-0.5">
+                              WhatsApp: {primaryPhone ? (formatPhoneQuick(primaryPhone) || primaryPhone) : 'Sem número'}
                             </span>
                           </div>
-                          <span className="text-[11px] text-slate-500 font-mono block">WhatsApp Vinculado (Oculto)</span>
-                          <span className="text-[10px] text-slate-400">
-                            Expira em: {expDate.toLocaleDateString('pt-BR')} às {expDate.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
-                          </span>
+
+                          <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                            {primaryPhone && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const liberated = addExtendedTrialClient(st.company?.name || st.slug, primaryPhone, 2);
+                                  setLastLiberatedClient(liberated);
+                                }}
+                                className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-black cursor-pointer"
+                              >
+                                +2 Dias
+                              </button>
+                            )}
+                            {(isMasterAdmin || isAdmin) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  loadCatalogStoreForAdminTest({
+                                    company: st.company,
+                                    paymentSettings: st.paymentSettings,
+                                    activeSeller: st.activeSeller,
+                                    products: Array.isArray(st.products) ? st.products : [],
+                                    subscriptionStatus: st.subscriptionStatus
+                                  });
+                                  setActiveSubTab('costs');
+                                  showToast('success', 'Empresa Aberta!', `"${st.company?.name || st.slug}" (${prodCount} produtos) carregada para conferência.`);
+                                }}
+                                className="px-2.5 py-1.5 bg-cyan-600 hover:bg-cyan-700 text-white rounded-lg text-[11px] font-black cursor-pointer"
+                              >
+                                Conferir Produtos
+                              </button>
+                            )}
+                          </div>
                         </div>
+                      );
+                    })}
 
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const cleanPhone = client.clientPhone.replace(/\D/g, '');
-                              const phoneWithCountry = cleanPhone.startsWith('55') ? cleanPhone : `55${cleanPhone}`;
-                              const directUrl = `${getPublicShareOrigin()}/?tab=client-store&trial=extended&cliente=${encodeURIComponent(client.clientName)}`;
-                              const text = encodeURIComponent(
-                                `Olá ${client.clientName}! Seu acesso de teste foi liberado pela Administradora Márcia por mais 2 dias grátis!\n\n` +
-                                `Acesse agora o aplicativo no link abaixo:\n${directUrl}`
-                              );
-                              window.open(`https://wa.me/${phoneWithCountry}?text=${text}`, '_blank');
-                            }}
-                            className="p-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 rounded-lg text-xs font-bold cursor-pointer"
-                            title="Enviar WhatsApp"
-                          >
-                            <Send className="w-3.5 h-3.5" />
-                          </button>
+                    {extMatches.map((client) => {
+                      const isCopied = copiedClientId === client.id;
+                      const expDate = new Date(client.expiresAt);
+                      const isStillActive = expDate.getTime() > Date.now();
 
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const directUrl = `${getPublicShareOrigin()}/?tab=client-store&trial=extended&cliente=${encodeURIComponent(client.clientName)}`;
-                              navigator.clipboard.writeText(directUrl);
-                              setCopiedClientId(client.id);
-                              showToast('success', 'Link Copiado!', 'Link copiado.');
-                              setTimeout(() => setCopiedClientId(null), 2500);
-                            }}
-                            className="p-1.5 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 rounded-lg text-xs cursor-pointer"
-                            title="Copiar Link"
-                          >
-                            {isCopied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                          </button>
+                      return (
+                        <div
+                          key={client.id}
+                          className="p-3 bg-slate-50 border border-slate-200 rounded-2xl flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-bold text-slate-900 truncate">{client.clientName}</span>
+                              <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                isStillActive ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
+                              }`}>
+                                {isStillActive ? 'Ativo' : 'Expirado'}
+                              </span>
+                            </div>
+                            <span className="text-[11px] text-slate-700 font-mono font-semibold block">
+                              WhatsApp: {formatPhoneQuick(client.clientPhone)}
+                            </span>
+                            <span className="text-[10px] text-slate-400">
+                              Expira em: {expDate.toLocaleDateString('pt-BR')} às {expDate.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
+                            </span>
+                          </div>
 
-                          <button
-                            type="button"
-                            onClick={() => {
-                              removeExtendedTrialClient(client.id);
-                              showToast('info', 'Liberação Removida', `A extensão de teste de ${client.clientName} foi removida.`);
-                            }}
-                            className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg text-xs cursor-pointer"
-                            title="Excluir liberação"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const cleanPhone = client.clientPhone.replace(/\D/g, '');
+                                const phoneWithCountry = cleanPhone.startsWith('55') ? cleanPhone : `55${cleanPhone}`;
+                                const directUrl = `${getPublicShareOrigin()}/?tab=client-store&trial=extended&cliente=${encodeURIComponent(client.clientName)}`;
+                                const text = encodeURIComponent(
+                                  `Olá ${client.clientName}! Seu acesso de teste foi liberado pela Administradora Márcia por mais 2 dias grátis!\n\n` +
+                                  `Acesse agora o aplicativo no link abaixo:\n${directUrl}`
+                                );
+                                window.open(`https://wa.me/${phoneWithCountry}?text=${text}`, '_blank');
+                              }}
+                              className="p-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 rounded-lg text-xs font-bold cursor-pointer"
+                              title="Enviar WhatsApp"
+                            >
+                              <Send className="w-3.5 h-3.5" />
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const directUrl = `${getPublicShareOrigin()}/?tab=client-store&trial=extended&cliente=${encodeURIComponent(client.clientName)}`;
+                                navigator.clipboard.writeText(directUrl);
+                                setCopiedClientId(client.id);
+                                showToast('success', 'Link Copiado!', 'Link copiado.');
+                                setTimeout(() => setCopiedClientId(null), 2500);
+                              }}
+                              className="p-1.5 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 rounded-lg text-xs cursor-pointer"
+                              title="Copiar Link"
+                            >
+                              {isCopied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                removeExtendedTrialClient(client.id);
+                                showToast('info', 'Liberação Removida', `A extensão de teste de ${client.clientName} foi removida.`);
+                              }}
+                              className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg text-xs cursor-pointer"
+                              title="Excluir liberação"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
+                      );
+                    })}
+                  </div>
+                );
+              })()}
             </div>
           </div>
         )}
@@ -1514,7 +1830,7 @@ export const CompanyManagementView: React.FC = () => {
         {/* ======================= TAB 4: TESTE ADMIN (RESTRITA) ======================= */}
         {activeSubTab === 'admin-share-test' && (isMasterAdmin || isAdmin) && (
           <div className="max-w-4xl mx-auto">
-            <AdminShareTestPanel />
+            <AdminShareTestPanel onStoreLoadedForTest={() => setActiveSubTab('costs')} />
           </div>
         )}
       </div>
@@ -1588,11 +1904,12 @@ export const CompanyManagementView: React.FC = () => {
                     WhatsApp para Pedidos
                   </label>
                   <input
-                    type="password"
-                    placeholder="****************"
+                    type="tel"
+                    inputMode="tel"
+                    placeholder="(00) 00000-0000"
                     value={supPhone}
                     onChange={e => setSupPhone(e.target.value)}
-                    className="w-full px-3.5 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-medium outline-none focus:bg-white focus:border-emerald-600 tracking-widest"
+                    className="w-full px-3.5 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-medium outline-none focus:bg-white focus:border-emerald-600 tracking-wide"
                   />
                 </div>
 

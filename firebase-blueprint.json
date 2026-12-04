@@ -1,0 +1,365 @@
+{
+  "entities": {
+    "MerchantStore": {
+      "title": "MerchantStore",
+      "description": "Registered merchant store, contact WhatsApp numbers, product catalog, and trial/subscription state synchronized across devices.",
+      "type": "object",
+      "properties": {
+        "companyId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique tenant identifier for the merchant store."
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "^[a-z0-9\\-]+$",
+          "description": "Normalized URL slug for the store."
+        },
+        "companyName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the registered company."
+        },
+        "ownerName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Name of the store owner or operator."
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 30,
+          "description": "Primary phone/WhatsApp number registered by the merchant."
+        },
+        "registeredPhones": {
+          "type": "array",
+          "description": "Canonical phone numbers linked to the merchant store (max 20)."
+        },
+        "logoEmoji": {
+          "type": "string",
+          "maxLength": 16,
+          "description": "Emoji icon representing the store."
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Store business category."
+        },
+        "ownerToken": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Device-bound ownership token validating updates from the originating merchant browser."
+        },
+        "merchantWhatsapp": {
+          "type": "string",
+          "maxLength": 30,
+          "description": "Configured storefront WhatsApp number."
+        },
+        "pixKey": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Configured Pix key."
+        },
+        "pixKeyType": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Type of Pix key."
+        },
+        "receivingBank": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Configured receiving bank identifier."
+        },
+        "merchantCity": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Merchant city for Pix receipts."
+        },
+        "activeSeller": {
+          "type": "object",
+          "description": "Active seller profile metadata."
+        },
+        "sellers": {
+          "type": "array",
+          "description": "Configured seller profiles (max 20)."
+        },
+        "products": {
+          "type": "array",
+          "description": "Store catalog products (max 300)."
+        },
+        "productsCount": {
+          "type": "integer",
+          "description": "Count of products in the catalog."
+        },
+        "subscriptionStatus": {
+          "type": "object",
+          "description": "Trial/subscription status snapshot."
+        },
+        "hasPassword": {
+          "type": "boolean",
+          "description": "Indicates whether the merchant set a custom restricted-area password."
+        },
+        "sourceOrigin": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Origin URL where the store synced from."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "companyId",
+        "slug",
+        "companyName",
+        "ownerToken",
+        "registeredPhones",
+        "products",
+        "productsCount",
+        "subscriptionStatus",
+        "hasPassword",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PublicCatalog": {
+      "title": "PublicCatalog",
+      "description": "Publicly readable storefront document keyed by clean store slug for direct buyer catalog links.",
+      "type": "object",
+      "properties": {
+        "companyId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "^[a-z0-9\\-]+$"
+        },
+        "companyName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "ownerToken": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "logoEmoji": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "merchantWhatsapp": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "pixKey": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "pixKeyType": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "receivingBank": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "merchantCity": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "activeSeller": {
+          "type": "object"
+        },
+        "sellers": {
+          "type": "array"
+        },
+        "products": {
+          "type": "array"
+        },
+        "productsCount": {
+          "type": "integer"
+        },
+        "hasPassword": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "companyId",
+        "slug",
+        "companyName",
+        "ownerToken",
+        "products",
+        "productsCount",
+        "hasPassword",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ExtendedTrialClient": {
+      "title": "ExtendedTrialClient",
+      "description": "Admin-authorized +2 day trial extension record.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clientName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "clientPhone": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 30
+        },
+        "extendedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "expiresAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "daysAdded": {
+          "type": "integer"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ACTIVE", "EXPIRED"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "clientName",
+        "clientPhone",
+        "extendedAt",
+        "expiresAt",
+        "daysAdded",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TrialClaim": {
+      "title": "TrialClaim",
+      "description": "Single-document phone-keyed lookup for blocked clients verifying admin-granted +2 day extension.",
+      "type": "object",
+      "properties": {
+        "clientName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "expiresAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "daysAdded": {
+          "type": "integer"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ACTIVE", "EXPIRED"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "clientName",
+        "expiresAt",
+        "daysAdded",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized admin UID document.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["email", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/stores/{storeId}": {
+      "schema": { "$ref": "#/entities/MerchantStore" },
+      "description": "Merchant stores and registered phone numbers; readable and listable strictly by verified Admin."
+    },
+    "/publicCatalogs/{slug}": {
+      "schema": { "$ref": "#/entities/PublicCatalog" },
+      "description": "Public storefront catalog accessed by direct get() on /loja/:slug; list queries forbidden."
+    },
+    "/extendedTrials/{trialId}": {
+      "schema": { "$ref": "#/entities/ExtendedTrialClient" },
+      "description": "Admin-only registry of +2 day trial extensions."
+    },
+    "/trialClaims/{phoneKey}": {
+      "schema": { "$ref": "#/entities/TrialClaim" },
+      "description": "Single-document lookup by phone digits for self-service +2 day unlock."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Admin UID allowlist records."
+    }
+  }
+}

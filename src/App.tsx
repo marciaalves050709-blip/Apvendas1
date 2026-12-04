@@ -31,6 +31,7 @@ import { OfflineIndicator } from './components/pwa/OfflineIndicator';
 import { AppUpdateModal } from './components/pwa/AppUpdateModal';
 import { AppUpdateBanner } from './components/pwa/AppUpdateBanner';
 import { PWAInstallModal } from './components/pwa/PWAInstallModal';
+import { ErrorBoundary } from './components/common/ErrorBoundary';
 
 const MainLayout: React.FC = () => {
   const [isDirectInstallModalOpen, setIsDirectInstallModalOpen] = React.useState(false);
@@ -195,8 +196,10 @@ const MainLayout: React.FC = () => {
 
 export default function App() {
   return (
-    <AppProvider>
-      <MainLayout />
-    </AppProvider>
+    <ErrorBoundary>
+      <AppProvider>
+        <MainLayout />
+      </AppProvider>
+    </ErrorBoundary>
   );
 }

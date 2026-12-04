@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Smartphone, Download, Check, Sparkles } from 'lucide-react';
 import { usePWAInstall } from '../../hooks/usePWAInstall';
+import { useApp } from '../../context/AppContext';
 import { PWAInstallModal } from './PWAInstallModal';
 import confetti from 'canvas-confetti';
 
@@ -10,6 +11,7 @@ interface PWAInstallButtonProps {
 
 export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ variant = 'header' }) => {
   const { isInstalled, isInstallable, isIOS, install } = usePWAInstall();
+  const { hasRegisteredCompany } = useApp();
   const [showModal, setShowModal] = useState(false);
   const [isPressing, setIsPressing] = useState(false);
 
@@ -28,9 +30,14 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ variant = 'h
     setIsPressing(true);
     setTimeout(() => setIsPressing(false), 300);
 
+    const isOnStoreRoute =
+      typeof window !== 'undefined' &&
+      (window.location.pathname.startsWith('/loja/') || window.location.pathname.startsWith('/l/'));
+
     try {
-      // If native prompt is available, launch it directly!
-      if (isInstallable) {
+      // Only fire the native browser prompt immediately if the user already has a registered store
+      // AND is already on that store's dedicated /loja/:slug URL (so the manifest start_url matches the store).
+      if (isInstallable && hasRegisteredCompany && isOnStoreRoute) {
         const res = await install();
         if (res.success && res.action === 'prompt') {
           try {
@@ -49,8 +56,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ variant = 'h
         }
       }
 
-      // If browser doesn't have native beforeinstallprompt (e.g. iOS or in-app browser or Chrome throttled),
-      // open the install guidance modal immediately with zero wait!
+      // Open the company-aware install modal so unregistered users or root / visitors get routed to their store's own URL/manifest
       setShowModal(true);
     } catch {
       setShowModal(true);

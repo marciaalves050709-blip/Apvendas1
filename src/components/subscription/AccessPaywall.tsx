@@ -51,16 +51,17 @@ export const AccessPaywall: React.FC = () => {
     isAccessAllowed,
     isTestBlockMode,
     openAdminPasswordModal,
-    checkAndApplyClientTrialExtension,
+    checkAndApplyClientTrialExtensionAsync,
     showToast
   } = useApp();
 
   // Self-service validation for clients liberated by Admin Márcia
   const [clientLookupInput, setClientLookupInput] = useState('');
   const [lookupError, setLookupError] = useState('');
+  const [isValidatingClaim, setIsValidatingClaim] = useState(false);
   const [showClientValidation, setShowClientValidation] = useState(false);
 
-  const handleValidateClientLiberation = (e?: React.FormEvent) => {
+  const handleValidateClientLiberation = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     setLookupError('');
     const query = clientLookupInput.trim();
@@ -69,12 +70,17 @@ export const AccessPaywall: React.FC = () => {
       return;
     }
 
-    const success = checkAndApplyClientTrialExtension(query);
-    if (success) {
-      setClientLookupInput('');
-      setShowClientValidation(false);
-    } else {
-      setLookupError('Nome ou celular não localizado nas liberações ativas. Solicite a liberação com a Administradora Márcia Alves pelo WhatsApp.');
+    setIsValidatingClaim(true);
+    try {
+      const success = await checkAndApplyClientTrialExtensionAsync(query);
+      if (success) {
+        setClientLookupInput('');
+        setShowClientValidation(false);
+      } else {
+        setLookupError('Nome ou celular não localizado nas liberações ativas. Solicite a liberação com a Administradora Márcia Alves pelo WhatsApp.');
+      }
+    } finally {
+      setIsValidatingClaim(false);
     }
   };
 
@@ -285,10 +291,11 @@ export const AccessPaywall: React.FC = () => {
 
                   <button
                     type="submit"
-                    className="w-full sm:w-auto px-5 py-2 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-xs rounded-xl shadow-md cursor-pointer transition-all flex items-center justify-center gap-1.5 shrink-0"
+                    disabled={isValidatingClaim}
+                    className="w-full sm:w-auto px-5 py-2 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-xs rounded-xl shadow-md cursor-pointer transition-all flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-60"
                   >
                     <CheckCircle2 className="w-4 h-4 text-emerald-200" />
-                    <span>Ativar Meus +2 Dias</span>
+                    <span>{isValidatingClaim ? 'Verificando...' : 'Ativar Meus +2 Dias'}</span>
                   </button>
                 </div>
 

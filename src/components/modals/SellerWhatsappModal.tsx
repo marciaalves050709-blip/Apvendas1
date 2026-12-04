@@ -4,6 +4,7 @@ import { SellerProfile, BankProvider } from '../../types';
 import { 
   formatPhoneToWhatsApp 
 } from '../../utils/whatsappHelper';
+import { formatPhoneQuick } from '../../utils/shareHelper';
 import { 
   generatePixPayload, 
   BANKS_LIST, 
@@ -330,9 +331,9 @@ export const SellerWhatsappModal: React.FC<SellerWhatsappModalProps> = ({
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 flex-1">
                         <p className="font-black text-xs text-slate-900 truncate">{s.name}</p>
-                        <p className="text-[11px] text-slate-500 flex items-center gap-1 mt-0.5 truncate">
-                          <Phone className="w-2.5 h-2.5 text-emerald-600" />
-                          <span>WhatsApp Protegido (Oculto)</span>
+                        <p className="text-[11px] text-emerald-800 font-mono font-bold flex items-center gap-1 mt-0.5 truncate">
+                          <Phone className="w-2.5 h-2.5 text-emerald-600 shrink-0" />
+                          <span>{formatPhoneQuick(s.whatsapp) || 'Sem WhatsApp'}</span>
                         </p>
                         <p className="text-[10px] text-slate-600 font-mono mt-1 truncate bg-slate-100 px-1.5 py-0.5 rounded-md flex items-center justify-between">
                           <span>Pix: ****************</span>
@@ -427,22 +428,28 @@ export const SellerWhatsappModal: React.FC<SellerWhatsappModalProps> = ({
 
               {/* WhatsApp do Vendedor */}
               <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                  WhatsApp para Receber os Pedidos *
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1 flex items-center justify-between">
+                  <span>WhatsApp para Receber os Pedidos *</span>
+                  {whatsapp.replace(/\D/g, '').length >= 8 && (
+                    <span className="text-[10px] font-bold text-emerald-700 font-mono">
+                      ✓ {formatPhoneQuick(whatsapp)}
+                    </span>
+                  )}
                 </label>
                 <div className="relative">
                   <Phone className="w-4 h-4 text-emerald-600 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
-                    type="password"
+                    type="tel"
+                    inputMode="tel"
                     required
-                    placeholder="****************"
+                    placeholder="(00) 00000-0000"
                     value={whatsapp}
                     onChange={e => handlePhoneInputChange(e.target.value)}
-                    className="w-full pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-300 focus:bg-white focus:border-emerald-600 rounded-xl text-xs font-mono font-bold text-slate-900 outline-none transition-all tracking-widest"
+                    className="w-full pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-300 focus:bg-white focus:border-emerald-600 rounded-xl text-xs font-mono font-bold text-slate-900 outline-none transition-all tracking-wide"
                   />
                 </div>
                 <p className="text-[10px] text-slate-500 mt-1">
-                  🔒 Número oculto e protegido — os pedidos dos clientes são enviados direto para este WhatsApp.
+                  👁️ Número visível na área restrita para você conferir se cadastrou certo (oculto para clientes na loja).
                 </p>
               </div>
 
