@@ -25,10 +25,17 @@ import {
   SellerProfile
 } from '../types';
 import {
+  areSameCompanyStoreRecords,
   collectCompanyPhones,
+  isForeignSeedProductItem,
+  isPlaceholderStoreTokenShared,
+  isRootMaquiagemTopSlug,
+  mergeStoreRecordsPreferRichProducts,
   normalizePhoneDigits,
   normalizeStoreSlugShared,
-  StoreSubscriptionSnapshot
+  phonesMatch,
+  StoreSubscriptionSnapshot,
+  stripForeignSeedProducts
 } from '../utils/shareHelper';
 
 const DEVICE_OWNER_TOKEN_KEY = 'appvendas_device_owner_token_v1';
@@ -179,6 +186,9 @@ function isFirestoreCode(err: unknown, targetCode: string): boolean {
 export interface SyncFirestoreOptions {
   subscriptionStatus?: StoreSubscriptionSnapshot;
   hasPassword?: boolean;
+  forceClear?: boolean;
+  isNewRegistration?: boolean;
+  onlyIfMissing?: boolean;
 }
 
 const CREATED_STORES_MARKER_KEY = 'appvendas_fs_created_stores_v1';
@@ -217,12 +227,6 @@ export async function syncStoreToFirestore(
   const rawName = String(company?.name || paymentSettings?.merchantName || 'Minha Loja').trim().slice(0, 120) || 'Minha Loja';
   const baseSlug = sanitizeSlug(company?.slug || rawName);
   const rawId = String(company?.id || '').trim();
-  const isDefaultNonAdmin =
-    (!rawId || rawId === 'empresa_principal') && baseSlug !== 'maquiagemtop';
-  const storeId = isDefaultNonAdmin
-    ? sanitizeId(`store_${baseSlug}_${ownerToken.slice(0, 8)}`, `store_${ownerToken.slice(0, 12)}`)
-    : sanitizeId(rawId || `empresa_${baseSlug}`, `store_${ownerToken.slice(0, 12)}`);
-
   const phoneEntries = collectCompanyPhones(company, paymentSettings, activeSeller);
   const registeredPhones = phoneEntries
     .map((p) => p.phone)
@@ -231,8 +235,23 @@ export async function syncStoreToFirestore(
   const primaryPhone = String(
     company?.phone || paymentSettings?.merchantWhatsapp || activeSeller?.whatsapp || registeredPhones[0] || ''
   ).slice(0, 30);
+  const phoneTail = registeredPhones[0] ? registeredPhones[0].slice(-4) : '';
+  const deviceOwnedStoreId = sanitizeId(
+    phoneTail ? `store_${baseSlug}_${phoneTail}_${ownerToken.slice(0, 6)}` : `store_${baseSlug}_${ownerToken.slice(0, 8)}`,
+    `store_${ownerToken.slice(0, 12)}`
+  );
+  const isDefaultNonAdmin =
+    (!rawId || rawId === 'empresa_principal') && !isRootMaquiagemTopSlug(baseSlug);
+  const requestedStoreId = isDefaultNonAdmin
+    ? deviceOwnedStoreId
+    : sanitizeId(rawId || (phoneTail ? `empresa_${baseSlug}_${phoneTail}` : `empresa_${baseSlug}`), `store_${ownerToken.slice(0, 12)}`);
+  let effectiveStoreId = requestedStoreId;
 
-  const safeProducts = sanitizeProductsForFirestore(products || []);
+  const rawProductsList = Array.isArray(products) ? products : [];
+  const scrubbedProducts = stripForeignSeedProducts(rawProductsList, baseSlug);
+  const hadContamination = scrubbedProducts.length !== rawProductsList.length;
+  const safeProducts = sanitizeProductsForFirestore(scrubbedProducts);
+
   const safeSellers = Array.isArray(paymentSettings?.sellers)
     ? paymentSettings.sellers.slice(0, 20).map(sanitizeSellerForFirestore)
     : [];
@@ -243,6 +262,9 @@ export async function syncStoreToFirestore(
     typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin.slice(0, 120)
       : '';
+
+  const shouldOmitProductsOnUpdate =
+    safeProducts.length === 0 && !opts?.forceClear && !opts?.isNewRegistration && !hadContamination;
 
   const storeUpdateFields: Record<string, any> = {
     slug: baseSlug,
@@ -259,25 +281,39 @@ export async function syncStoreToFirestore(
     merchantCity: String(paymentSettings?.merchantCity || 'Barcarena PA').slice(0, 60),
     activeSeller: safeActiveSeller,
     sellers: safeSellers,
-    products: safeProducts,
-    productsCount: safeProducts.length,
+    ...(shouldOmitProductsOnUpdate
+      ? {}
+      : { products: safeProducts, productsCount: safeProducts.length }),
     subscriptionStatus: safeSub,
     hasPassword,
     sourceOrigin,
     updatedAt: serverTimestamp()
   };
 
-  const storeCreateFields: Record<string, any> = {
-    companyId: storeId,
+  const buildCreateFields = (targetId: string): Record<string, any> => ({
+    companyId: targetId,
     ownerToken,
     ...storeUpdateFields,
+    products: safeProducts,
+    productsCount: safeProducts.length,
     createdAt: serverTimestamp()
-  };
+  });
 
-  const storePath = `stores/${storeId}`;
-  const storeRef = doc(db, 'stores', storeId);
+  const storePath = `stores/${requestedStoreId}`;
+  let storeRef = doc(db, 'stores', requestedStoreId);
+  if (opts?.onlyIfMissing) {
+    try {
+      const existingCloudSnap = await getDoc(storeRef);
+      if (existingCloudSnap.exists()) {
+        const existingCloudSlug = sanitizeSlug(existingCloudSnap.data()?.slug || baseSlug);
+        return { ok: true, storeId: requestedStoreId, publicSlug: existingCloudSlug || baseSlug };
+      }
+    } catch {
+      // Proceed only if read fails cleanly
+    }
+  }
   let storeSynced = false;
-  const alreadyCreated = hasMarkedStoreCreated(storeId);
+  const alreadyCreated = hasMarkedStoreCreated(requestedStoreId);
 
   try {
     if (alreadyCreated) {
@@ -286,8 +322,8 @@ export async function syncStoreToFirestore(
         storeSynced = true;
       } catch (upErr) {
         if (isFirestoreCode(upErr, 'not-found') || isFirestoreCode(upErr, 'permission-denied')) {
-          await setDoc(storeRef, storeCreateFields);
-          markStoreCreated(storeId);
+          await setDoc(storeRef, buildCreateFields(requestedStoreId));
+          markStoreCreated(requestedStoreId);
           storeSynced = true;
         } else {
           handleFirestoreError(upErr, OperationType.UPDATE, storePath);
@@ -295,13 +331,13 @@ export async function syncStoreToFirestore(
       }
     } else {
       try {
-        await setDoc(storeRef, storeCreateFields);
-        markStoreCreated(storeId);
+        await setDoc(storeRef, buildCreateFields(requestedStoreId));
+        markStoreCreated(requestedStoreId);
         storeSynced = true;
       } catch (setErr) {
         if (isFirestoreCode(setErr, 'permission-denied') || isFirestoreCode(setErr, 'already-exists')) {
           await updateDoc(storeRef, storeUpdateFields);
-          markStoreCreated(storeId);
+          markStoreCreated(requestedStoreId);
           storeSynced = true;
         } else {
           handleFirestoreError(setErr, OperationType.CREATE, storePath);
@@ -309,7 +345,30 @@ export async function syncStoreToFirestore(
       }
     }
   } catch (err) {
-    if (!storeSynced) {
+    if (!storeSynced && !isAuthenticatedAdmin(auth.currentUser) && requestedStoreId !== deviceOwnedStoreId) {
+      // If an admin-created or another device's ownerToken blocked updating stores/{requestedStoreId},
+      // write to this merchant's own device-owned store doc so edits never drop silently.
+      try {
+        const fallbackRef = doc(db, 'stores', deviceOwnedStoreId);
+        try {
+          await setDoc(fallbackRef, buildCreateFields(deviceOwnedStoreId));
+        } catch (fbSetErr) {
+          if (isFirestoreCode(fbSetErr, 'permission-denied') || isFirestoreCode(fbSetErr, 'already-exists')) {
+            await updateDoc(fallbackRef, storeUpdateFields);
+          } else {
+            throw fbSetErr;
+          }
+        }
+        markStoreCreated(deviceOwnedStoreId);
+        effectiveStoreId = deviceOwnedStoreId;
+        storeRef = fallbackRef;
+        storeSynced = true;
+      } catch (fbErr) {
+        try {
+          handleFirestoreError(fbErr, OperationType.WRITE, `stores/${deviceOwnedStoreId}`);
+        } catch {}
+      }
+    } else if (!storeSynced) {
       try {
         handleFirestoreError(err, OperationType.WRITE, storePath);
       } catch {
@@ -331,8 +390,9 @@ export async function syncStoreToFirestore(
     merchantCity: String(paymentSettings?.merchantCity || 'Barcarena PA').slice(0, 60),
     activeSeller: safeActiveSeller,
     sellers: safeSellers,
-    products: safeProducts,
-    productsCount: safeProducts.length,
+    ...(shouldOmitProductsOnUpdate
+      ? {}
+      : { products: safeProducts, productsCount: safeProducts.length }),
     hasPassword,
     updatedAt: serverTimestamp()
   };
@@ -345,20 +405,47 @@ export async function syncStoreToFirestore(
       const existingSnap = await getDoc(pubRef);
       if (!existingSnap.exists()) {
         await setDoc(pubRef, {
-          companyId: storeId,
+          companyId: effectiveStoreId,
           slug: safeCand,
           ownerToken,
           ...pubUpdateFields,
+          products: safeProducts,
+          productsCount: safeProducts.length,
           createdAt: serverTimestamp()
         });
         return true;
       }
       const existingData = existingSnap.data();
-      if (existingData?.ownerToken === ownerToken || isAuthenticatedAdmin(auth.currentUser)) {
-        await updateDoc(pubRef, pubUpdateFields);
+      const existingCompId = String(existingData?.companyId || '').trim();
+      const existingPhone = String(existingData?.merchantWhatsapp || '').trim();
+      const phoneConflict = Boolean(
+        existingPhone &&
+        primaryPhone &&
+        !phonesMatch(existingPhone, primaryPhone)
+      );
+      const isSameStoreAlias =
+        !phoneConflict &&
+        Boolean(primaryPhone && existingPhone && phonesMatch(existingPhone, primaryPhone)) &&
+        (/^empresa_/i.test(existingCompId) || /^store_/i.test(existingCompId));
+      const sameCompanyOrUnbound =
+        (!existingCompId || existingCompId === effectiveStoreId || existingCompId === requestedStoreId || isSameStoreAlias) &&
+        !phoneConflict;
+      const isAdminSession = isAuthenticatedAdmin(auth.currentUser);
+      if (
+        sameCompanyOrUnbound &&
+        (existingData?.ownerToken === ownerToken || isAdminSession)
+      ) {
+        const existingPubHasForeignSeeds =
+          !isRootMaquiagemTopSlug(safeCand) &&
+          Array.isArray(existingData?.products) &&
+          existingData.products.some((p: any) => isForeignSeedProductItem(p, safeCand));
+        const finalPubPatch = existingPubHasForeignSeeds
+          ? { ...pubUpdateFields, products: safeProducts, productsCount: safeProducts.length }
+          : pubUpdateFields;
+        await updateDoc(pubRef, finalPubPatch);
         return true;
       }
-      // Owned by a different device -> use collision-safe suffixed slug
+      // Owned by a different company, phone, or device -> use collision-safe suffixed slug
       return false;
     } catch (pubErr) {
       try {
@@ -370,15 +457,18 @@ export async function syncStoreToFirestore(
 
   const firstPubOk = await tryPublishPublicSlug(baseSlug);
   if (!firstPubOk) {
-    const tail = storeId.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(-5) || 'loja';
+    const tail = effectiveStoreId.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(-5) || 'loja';
     const altSlug = sanitizeSlug(`${baseSlug}-${tail}`);
     const altOk = await tryPublishPublicSlug(altSlug);
     if (altOk) {
       publicSlug = altSlug;
+      if (storeSynced) {
+        updateDoc(storeRef, { slug: publicSlug, updatedAt: serverTimestamp() }).catch(() => {});
+      }
     }
   }
 
-  return { ok: storeSynced, storeId, publicSlug };
+  return { ok: storeSynced, storeId: effectiveStoreId, publicSlug };
 }
 
 export async function fetchPublicCatalogFromFirestore(slugInput: string): Promise<any | null> {
@@ -389,6 +479,12 @@ export async function fetchPublicCatalogFromFirestore(slugInput: string): Promis
     const snap = await getDoc(doc(db, 'publicCatalogs', safeSlug));
     if (!snap.exists()) return null;
     const d = snap.data();
+    const resolvedSlug = sanitizeSlug(d.slug || safeSlug);
+    const cleanedProducts = stripForeignSeedProducts(
+      Array.isArray(d.products) ? d.products : [],
+      resolvedSlug
+    );
+    const pubPhones = d.merchantWhatsapp ? [normalizePhoneDigits(d.merchantWhatsapp)].filter((p) => p.length >= 8) : [];
     return {
       slug: d.slug || safeSlug,
       company: {
@@ -400,6 +496,7 @@ export async function fetchPublicCatalogFromFirestore(slugInput: string): Promis
         logoEmoji: d.logoEmoji || '🏪',
         createdAt: toIsoString(d.createdAt) || undefined
       },
+      registeredPhones: pubPhones,
       paymentSettings: {
         merchantName: d.companyName || safeSlug,
         merchantWhatsapp: d.merchantWhatsapp || '',
@@ -410,7 +507,7 @@ export async function fetchPublicCatalogFromFirestore(slugInput: string): Promis
         sellers: Array.isArray(d.sellers) ? d.sellers : []
       },
       activeSeller: d.activeSeller || null,
-      products: Array.isArray(d.products) ? d.products : [],
+      products: cleanedProducts,
       hasPassword: Boolean(d.hasPassword),
       updatedAt: toIsoString(d.updatedAt) || new Date().toISOString()
     };
@@ -448,7 +545,9 @@ function mapFirestoreDocToStoreRecord(docId: string, d: any): FirestoreStoreReco
     const canon = normalizePhoneDigits(d.phone);
     if (canon.length >= 8) phones.unshift(canon);
   }
-  const products: Product[] = Array.isArray(d.products) ? d.products : [];
+  const rawProducts: Product[] = Array.isArray(d.products) ? d.products : [];
+  const products = stripForeignSeedProducts(rawProducts, slug);
+  const wasScrubbed = products.length !== rawProducts.length;
   return {
     slug,
     company: {
@@ -473,12 +572,166 @@ function mapFirestoreDocToStoreRecord(docId: string, d: any): FirestoreStoreReco
     },
     activeSeller: d.activeSeller || null,
     products,
-    productsCount: typeof d.productsCount === 'number' ? d.productsCount : products.length,
+    productsCount: wasScrubbed
+      ? products.length
+      : (typeof d.productsCount === 'number' ? d.productsCount : products.length),
     hasPassword: Boolean(d.hasPassword),
     subscriptionStatus: d.subscriptionStatus || null,
     sourceOrigin: d.sourceOrigin ? String(d.sourceOrigin) : undefined,
     updatedAt
   };
+}
+
+export async function cleanupContaminatedFirestoreStores(): Promise<{ cleanedDocs: number; deletedDuplicates: number }> {
+  if (!isAuthenticatedAdmin(auth.currentUser)) {
+    return { cleanedDocs: 0, deletedDuplicates: 0 };
+  }
+  let cleanedDocs = 0;
+  let deletedDuplicates = 0;
+  try {
+    const snap = await getDocs(collection(db, 'stores'));
+    const mappedEntries: Array<{ docId: string; rawData: any; record: FirestoreStoreRecord }> = [];
+
+    for (const docSnap of snap.docs) {
+      const rawData = docSnap.data();
+      const slug = sanitizeSlug(rawData?.slug || rawData?.companyName || docSnap.id);
+      const rawProds: Product[] = Array.isArray(rawData?.products) ? rawData.products : [];
+      const cleaned = stripForeignSeedProducts(rawProds, slug);
+      const hadForeignSeeds =
+        !isRootMaquiagemTopSlug(slug) &&
+        (cleaned.length !== rawProds.length ||
+          rawProds.some((p) => isForeignSeedProductItem(p, slug)) ||
+          rawData?.productsCount !== cleaned.length);
+
+      if (hadForeignSeeds) {
+        const sanitizedCleaned = sanitizeProductsForFirestore(cleaned);
+        try {
+          await updateDoc(doc(db, 'stores', docSnap.id), {
+            products: sanitizedCleaned,
+            productsCount: sanitizedCleaned.length,
+            updatedAt: serverTimestamp()
+          });
+          cleanedDocs += 1;
+        } catch {}
+
+        // Also clean matching publicCatalogs/{slug} if present and belongs to same company or matching phone
+        if (slug && !isPlaceholderStoreTokenShared(slug) && !isRootMaquiagemTopSlug(slug)) {
+          try {
+            const pubRef = doc(db, 'publicCatalogs', slug);
+            const pubSnap = await getDoc(pubRef);
+            if (pubSnap.exists()) {
+              const pubData = pubSnap.data();
+              const pubCompId = String(pubData?.companyId || '').trim();
+              const pubPhone = String(pubData?.merchantWhatsapp || '').trim();
+              const storePhone = String(rawData?.phone || rawData?.merchantWhatsapp || '').trim();
+              const matchesPub =
+                pubCompId === docSnap.id ||
+                pubCompId === rawData?.companyId ||
+                (storePhone && pubPhone && phonesMatch(storePhone, pubPhone));
+              if (matchesPub) {
+                const pubRawProds: Product[] = Array.isArray(pubData?.products) ? pubData.products : [];
+                const pubCleaned = stripForeignSeedProducts(pubRawProds, slug);
+                if (pubCleaned.length !== pubRawProds.length || pubData?.productsCount !== pubCleaned.length) {
+                  await updateDoc(pubRef, {
+                    products: sanitizeProductsForFirestore(pubCleaned),
+                    productsCount: pubCleaned.length,
+                    updatedAt: serverTimestamp()
+                  });
+                }
+              }
+            }
+          } catch {}
+        }
+      }
+
+      mappedEntries.push({
+        docId: docSnap.id,
+        rawData,
+        record: mapFirestoreDocToStoreRecord(docSnap.id, {
+          ...rawData,
+          products: cleaned,
+          productsCount: cleaned.length
+        })
+      });
+    }
+
+    // Remove empty duplicate store docs sharing the exact same non-placeholder slug & overlapping phone
+    const mergedRecords = mergeStoreRecordsPreferRichProducts(
+      mappedEntries.map((e) => ({
+        ...e.record,
+        id: e.docId,
+        source: 'cloud' as const
+      }))
+    );
+
+    for (const keeper of mergedRecords) {
+      const keeperSlug = sanitizeSlug(keeper.slug || keeper.company?.slug || '');
+      if (!keeperSlug || isPlaceholderStoreTokenShared(keeperSlug) || isRootMaquiagemTopSlug(keeperSlug)) {
+        continue;
+      }
+
+      // Always verify & scrub publicCatalogs/{keeperSlug} even if the primary store doc was already cleaned
+      try {
+        const pubRef = doc(db, 'publicCatalogs', keeperSlug);
+        const pubSnap = await getDoc(pubRef);
+        if (pubSnap.exists()) {
+          const pubData = pubSnap.data();
+          const pubCompId = String(pubData?.companyId || '').trim();
+          const pubPhone = String(pubData?.merchantWhatsapp || '').trim();
+          const keeperPhones = keeper.registeredPhones || [];
+          const keeperDocId = String(keeper.company?.id || keeper.id || '');
+          const phoneMatchesPub = Boolean(
+            pubPhone &&
+            keeperPhones.some((kp) => phonesMatch(kp, pubPhone))
+          );
+          const sameKeeper =
+            pubCompId === keeperDocId ||
+            phoneMatchesPub ||
+            !pubCompId;
+          if (sameKeeper) {
+            const pubRawProds: Product[] = Array.isArray(pubData?.products) ? pubData.products : [];
+            const pubCleaned = stripForeignSeedProducts(pubRawProds, keeperSlug);
+            const targetProds =
+              pubCleaned.length === 0 && Array.isArray(keeper.products) && keeper.products.length > 0
+                ? keeper.products
+                : pubCleaned;
+            if (
+              pubCleaned.length !== pubRawProds.length ||
+              pubData?.productsCount !== targetProds.length ||
+              (targetProds.length > pubCleaned.length)
+            ) {
+              await updateDoc(pubRef, {
+                products: sanitizeProductsForFirestore(targetProds),
+                productsCount: targetProds.length,
+                updatedAt: serverTimestamp()
+              });
+            }
+          }
+        }
+      } catch {}
+
+      const sameGroup = mappedEntries.filter((entry) =>
+        areSameCompanyStoreRecords(
+          { ...keeper, id: keeper.company?.id || keeper.id },
+          { ...entry.record, id: entry.docId }
+        )
+      );
+      if (sameGroup.length <= 1) continue;
+
+      const keeperDocId = String(keeper.company?.id || keeper.id || '');
+      for (const candidate of sameGroup) {
+        if (candidate.docId === keeperDocId) continue;
+        // Delete redundant duplicate doc only when it holds 0 products (safe cleanup of stale ghost shells)
+        if (candidate.record.products.length === 0) {
+          try {
+            await deleteDoc(doc(db, 'stores', candidate.docId));
+            deletedDuplicates += 1;
+          } catch {}
+        }
+      }
+    }
+  } catch {}
+  return { cleanedDocs, deletedDuplicates };
 }
 
 export function subscribeAllFirestoreStores(
@@ -522,6 +775,45 @@ export async function fetchAllFirestoreStoresOnce(): Promise<FirestoreStoreRecor
     return list;
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function fetchFirestoreStoreById(storeId: string): Promise<FirestoreStoreRecord | null> {
+  if (!isAuthenticatedAdmin(auth.currentUser)) {
+    return null;
+  }
+  const safeId = sanitizeId(storeId, '');
+  if (!safeId) return null;
+  const path = `stores/${safeId}`;
+  try {
+    const snap = await getDoc(doc(db, 'stores', safeId));
+    if (!snap.exists()) return null;
+    return mapFirestoreDocToStoreRecord(snap.id, snap.data());
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.GET, path);
+    } catch {}
+    return null;
+  }
+}
+
+export async function fetchFirestoreStoresByPhone(phoneInput: string): Promise<FirestoreStoreRecord[]> {
+  const canon = normalizePhoneDigits(phoneInput);
+  if (canon.length < 8 || !isAuthenticatedAdmin(auth.currentUser)) {
+    return [];
+  }
+  try {
+    const all = await fetchAllFirestoreStoresOnce();
+    return all.filter((st) => {
+      const phones = [
+        ...(st.registeredPhones || []),
+        st.company?.phone || '',
+        st.paymentSettings?.merchantWhatsapp || ''
+      ].filter(Boolean);
+      return phones.some((p) => phonesMatch(p, canon));
+    });
+  } catch {
+    return [];
   }
 }
 

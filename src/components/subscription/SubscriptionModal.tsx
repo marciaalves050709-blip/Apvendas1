@@ -10,7 +10,8 @@ import {
   phoneContainsQuery,
   normalizePhoneDigits,
   formatPhoneQuick,
-  classifyStorePaymentStatus
+  classifyStorePaymentStatus,
+  mergeStoreRecordsPreferRichProducts
 } from '../../utils/shareHelper';
 import { 
   X, 
@@ -754,16 +755,12 @@ export const SubscriptionModal: React.FC = () => {
                       return nameMatch || phoneMatch;
                     });
 
-                    const combinedStoreMap = new Map<string, any>();
-                    for (const st of [...cloudStores, ...modalServerStores]) {
-                      if (!st) continue;
-                      const key = `${st.company?.id || ''}::${st.slug || ''}`;
-                      if (!combinedStoreMap.has(key)) {
-                        combinedStoreMap.set(key, st);
-                      }
-                    }
+                    const mergedStores = mergeStoreRecordsPreferRichProducts<any>([
+                      ...(cloudStores || []).map((cs) => ({ ...cs, source: 'cloud' })),
+                      ...(modalServerStores || []).map((ms) => ({ ...ms, source: 'server' }))
+                    ].filter(Boolean));
 
-                    const storeMatches = Array.from(combinedStoreMap.values()).filter((st) => {
+                    const storeMatches = mergedStores.filter((st) => {
                       const names = [st.company?.name, st.paymentSettings?.merchantName, st.company?.ownerName]
                         .map(foldSearchText)
                         .filter(Boolean);

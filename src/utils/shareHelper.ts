@@ -465,6 +465,7 @@ export async function syncStoreToServer(
     keepalive?: boolean;
     subscriptionStatus?: StoreSubscriptionSnapshot;
     onResolvedSlug?: (slug: string) => void;
+    onResolvedStoreId?: (storeId: string) => void;
   }
 ): Promise<boolean> {
   try {
@@ -486,16 +487,16 @@ export async function syncStoreToServer(
         const perTenantRaw = company?.id
           ? localStorage.getItem(`appvendas_company_${company.id}_subscription`)
           : null;
-        const rawSub = perTenantRaw || localStorage.getItem('descart_clean_subscription_v1');
+        const isTargetRootAdmin =
+          storeSlug === 'maquiagemtop' ||
+          (company?.id === 'empresa_principal' && isPlaceholderStoreTokenShared(storeSlug));
+        const rawSub = perTenantRaw || (isTargetRootAdmin ? localStorage.getItem('descart_clean_subscription_v1') : null);
         if (rawSub) {
           const parsedSub = JSON.parse(rawSub);
           const isMasterPayload = Boolean(
             parsedSub?.lastPaymentRef?.includes('MASTER-ADMIN') ||
             (parsedSub?.subscriptionExpiresAt && new Date(parsedSub.subscriptionExpiresAt).getFullYear() > 2090)
           );
-          const isTargetRootAdmin =
-            company?.id === 'empresa_principal' ||
-            storeSlug === 'maquiagemtop';
           // Never overwrite a client store with Master Admin's lifetime subscription
           if (perTenantRaw || isTargetRootAdmin || (!isDeviceAdmin && !isMasterPayload)) {
             effectiveSubStatus = {
@@ -522,6 +523,11 @@ export async function syncStoreToServer(
           Boolean(localStorage.getItem(`tenant_${company.id}_company_password`))))
     );
 
+    const rawProductsInput = Array.isArray(products) ? products : [];
+    const cleanedProducts = stripForeignSeedProducts(rawProductsInput, storeSlug);
+    const hadSeedStrip = rawProductsInput.length > 0 && cleanedProducts.length !== rawProductsInput.length;
+    const effectiveForceClear = Boolean(opts.forceClear || (hadSeedStrip && cleanedProducts.length === 0));
+
     const registeredPhones = collectCompanyPhones(company, paymentSettings, activeSeller).map(e => e.phone);
     const publicStoreSnapshot = {
       slug: storeSlug,
@@ -529,7 +535,7 @@ export async function syncStoreToServer(
       company: { ...company, name: rawStoreName, slug: storeSlug },
       paymentSettings,
       activeSeller,
-      products: products || [],
+      products: cleanedProducts,
       registeredPhones,
       ...(effectiveSubStatus ? { subscriptionStatus: effectiveSubStatus } : {}),
       updatedAt: new Date().toISOString()
@@ -545,7 +551,7 @@ export async function syncStoreToServer(
           cleanSlug: publicStoreSnapshot.cleanSlug,
           companyId: company?.id,
           companyName: rawStoreName,
-          forceClear: Boolean(opts.forceClear),
+          forceClear: effectiveForceClear,
           storeData: publicStoreSnapshot,
           timestamp: Date.now()
         });
@@ -556,9 +562,11 @@ export async function syncStoreToServer(
     // Automatic cloud persistence via Firebase Firestore (works on Instagram WebViews, apvendas1.com.br, Android/iPhone, & preview)
     const firestorePromise = import('../services/firestoreStores')
       .then(({ syncStoreToFirestore }) =>
-        syncStoreToFirestore(company, paymentSettings, activeSeller, products, {
+        syncStoreToFirestore(company, paymentSettings, activeSeller, cleanedProducts, {
           subscriptionStatus: effectiveSubStatus,
-          hasPassword: hasCustomPassword
+          hasPassword: hasCustomPassword,
+          forceClear: effectiveForceClear,
+          isNewRegistration: Boolean(opts.isNewRegistration)
         })
       )
       .catch(() => ({ ok: false, storeId: '', publicSlug: storeSlug }));
@@ -571,9 +579,9 @@ export async function syncStoreToServer(
         company: publicStoreSnapshot.company,
         paymentSettings,
         activeSeller,
-        products: products || [],
+        products: cleanedProducts,
         registeredPhones,
-        forceClear: Boolean(opts.forceClear),
+        forceClear: effectiveForceClear,
         ...(effectiveSubStatus ? { subscriptionStatus: effectiveSubStatus } : {}),
         ...(opts.setAsActive !== undefined ? { setAsActive: opts.setAsActive } : {}),
         ...(opts.isRename ? { isRename: true } : {}),
@@ -603,6 +611,9 @@ export async function syncStoreToServer(
                 opts.onResolvedSlug(json.slug);
               }
             }
+            if (json?.companyId && typeof json.companyId === 'string' && opts.onResolvedStoreId) {
+              opts.onResolvedStoreId(json.companyId);
+            }
           } catch {
             isJsonSuccess = false;
           }
@@ -625,6 +636,9 @@ export async function syncStoreToServer(
     const fsResult = await firestorePromise;
     if (!isJsonSuccess && fsResult?.ok && fsResult.publicSlug && opts.onResolvedSlug) {
       opts.onResolvedSlug(fsResult.publicSlug);
+    }
+    if (fsResult?.ok && fsResult.storeId && opts.onResolvedStoreId) {
+      opts.onResolvedStoreId(fsResult.storeId);
     }
 
     return isJsonSuccess || Boolean(fsResult?.ok);
@@ -924,4 +938,452 @@ export async function shortenUrl(
 
   // Fallback: ALWAYS return clean official company URL (/loja/empresa) — NEVER expose ais-pre- or ?loja=&nome=&pix=&p= query codes
   return cleanFallbackUrl;
+}
+
+const PLACEHOLDER_STORE_TOKENS_SHARED = new Set([
+  '',
+  'loja',
+  'store',
+  'default',
+  'minha-loja',
+  'minhaloja',
+  'minha loja',
+  'minha-empresa',
+  'minhaempresa',
+  'minha empresa',
+  'empresa-principal',
+  'empresaprincipal',
+  'empresa principal',
+  'appvendas',
+  'app-vendas'
+]);
+
+export function isPlaceholderStoreTokenShared(val?: string): boolean {
+  const norm = normalizeStoreSlugShared(val || '');
+  const compact = norm.replace(/-/g, '');
+  const raw = String(val || '').trim().toLowerCase();
+  return (
+    PLACEHOLDER_STORE_TOKENS_SHARED.has(raw) ||
+    PLACEHOLDER_STORE_TOKENS_SHARED.has(norm) ||
+    PLACEHOLDER_STORE_TOKENS_SHARED.has(compact)
+  );
+}
+
+export function isSyntheticStoreIdShared(id?: string, slug?: string): boolean {
+  const clean = String(id || '').trim();
+  if (!clean) return true;
+  if (clean === 'empresa_principal' || clean === 'default' || clean === 'principal') return true;
+  const normSlug = normalizeStoreSlugShared(slug || '');
+  if (clean === normSlug || clean === `empresa_${normSlug}`) return true;
+  return false;
+}
+
+function isExplicitUniqueStoreIdShared(id?: string): boolean {
+  const clean = String(id || '').trim();
+  if (!clean || clean === 'empresa_principal') return false;
+  return (
+    /^empresa_[a-z0-9_-]*\d{5,}/i.test(clean) ||
+    /^store_[a-z0-9_-]+_[a-z0-9_-]{4,}$/i.test(clean)
+  );
+}
+
+const DEFAULT_SEED_IDS_SHARED = new Set([
+  'prod-gloss-01',
+  'prod-colher-sopa-01',
+  'prod-colher-sopa-02',
+  'prod-colher-sopa-03',
+  'prod-colher-01',
+  'prod-colher-02',
+  'prod-prato-01'
+]);
+
+const DEFAULT_SEED_SKUS_SHARED = new Set([
+  'PROD-GLOSS',
+  'PROD-COLHER-SOPA-1',
+  'PROD-COLHER-SOPA-2',
+  'PROD-COLHER-SOPA-3',
+  'PROD-COLHER-1',
+  'PROD-COLHER-2',
+  'PROD-PRATO-1'
+]);
+
+const DEFAULT_SEED_BARCODES_SHARED = new Set([
+  '789100000001',
+  '789100000002',
+  '789100000003',
+  '789100000004',
+  '789100000005',
+  '789100000006',
+  '789100000007'
+]);
+
+const DEMO_SEED_IDS_SHARED = new Set([
+  'demo-1',
+  'demo-2',
+  'demo-3',
+  'demo-4',
+  'demo-5'
+]);
+
+const DEMO_SEED_SKUS_SHARED = new Set([
+  'CD-200-W',
+  'PR-210-B',
+  'GD-300-D',
+  'MTX-AL-08',
+  'SAC-4050-B'
+]);
+
+const DEMO_SEED_BARCODES_SHARED = new Set([
+  '7891234560012',
+  '7891234560029',
+  '7891234560036',
+  '7891234560043',
+  '7891234560067'
+]);
+
+const DEFAULT_SEED_NAMES_FOLDED = new Set([
+  'glosss',
+  'colher de sopa',
+  'colher 1',
+  'colher 2',
+  'prato 15 cm'
+]);
+
+export function isRootMaquiagemTopSlug(storeSlug?: string | null): boolean {
+  return normalizeStoreSlugShared(storeSlug || '') === 'maquiagemtop';
+}
+
+export function isForeignSeedProductItem(p?: Partial<Product> | null, storeSlug?: string | null): boolean {
+  if (!p || typeof p !== 'object') return false;
+  if (isRootMaquiagemTopSlug(storeSlug)) return false;
+
+  const id = String(p.id || '').trim();
+  const sku = String(p.sku || '').trim().toUpperCase();
+  const barcode = String(p.barcode || '').trim();
+  const updatedAt = String(p.updatedAt || '').trim();
+  const foldedName = foldSearchText(String(p.name || ''));
+
+  if (id && (DEFAULT_SEED_IDS_SHARED.has(id) || DEMO_SEED_IDS_SHARED.has(id))) {
+    return true;
+  }
+  if (id && (/^p_share_\d+$/i.test(id) || /^shared_\d+$/i.test(id))) {
+    return true;
+  }
+  if (sku && barcode && DEFAULT_SEED_SKUS_SHARED.has(sku) && DEFAULT_SEED_BARCODES_SHARED.has(barcode)) {
+    return true;
+  }
+  if (sku && barcode && DEMO_SEED_SKUS_SHARED.has(sku) && DEMO_SEED_BARCODES_SHARED.has(barcode)) {
+    return true;
+  }
+  if (updatedAt === '2026-11-10T12:00:00.000Z' && foldedName && DEFAULT_SEED_NAMES_FOLDED.has(foldedName)) {
+    return true;
+  }
+  return false;
+}
+
+export function stripForeignSeedProducts(
+  products?: Product[] | null,
+  storeSlug?: string | null
+): Product[] {
+  if (!Array.isArray(products) || products.length === 0) return [];
+  if (isRootMaquiagemTopSlug(storeSlug)) {
+    return products;
+  }
+  return products.filter((p) => !isForeignSeedProductItem(p, storeSlug));
+}
+
+export function isForeignSeedProductList(products?: Product[] | null, storeSlug?: string | null): boolean {
+  if (!Array.isArray(products) || products.length === 0) return false;
+  if (isRootMaquiagemTopSlug(storeSlug)) return false;
+  return products.every((p) => isForeignSeedProductItem(p, storeSlug));
+}
+
+export interface MergeableStoreRecord {
+  id?: string;
+  slug?: string;
+  company?: Partial<CompanyAccount> & { id?: string; name?: string; slug?: string };
+  paymentSettings?: Partial<PaymentSettings> | Record<string, any>;
+  activeSeller?: SellerProfile | null;
+  products?: Product[];
+  productsCount?: number;
+  registeredPhones?: string[];
+  hasPassword?: boolean;
+  subscriptionStatus?: StoreSubscriptionSnapshot | null;
+  updatedAt?: string | null;
+  source?: string;
+  recordKey?: string;
+}
+
+function getAllPhonesFromRecord(rec: MergeableStoreRecord): string[] {
+  const rawList: string[] = [
+    ...(Array.isArray(rec.registeredPhones) ? rec.registeredPhones : []),
+    rec.company?.phone || '',
+    rec.paymentSettings?.merchantWhatsapp || '',
+    rec.activeSeller?.whatsapp || '',
+    ...(Array.isArray(rec.paymentSettings?.sellers)
+      ? rec.paymentSettings!.sellers.map((s: any) => s?.whatsapp || '')
+      : [])
+  ];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const r of rawList) {
+    const canon = normalizePhoneDigits(r);
+    if (canon.length >= 8 && !seen.has(canon)) {
+      seen.add(canon);
+      out.push(canon);
+    }
+  }
+  return out;
+}
+
+function getFreshnessTimestampMs(rec: MergeableStoreRecord): number {
+  const baseMs = rec.updatedAt ? new Date(rec.updatedAt).getTime() : 0;
+  const prodMax = (Array.isArray(rec.products) ? rec.products : []).reduce((max, p) => {
+    const t = p?.updatedAt ? new Date(p.updatedAt).getTime() : 0;
+    return Number.isFinite(t) && t > max ? t : max;
+  }, 0);
+  return Math.max(Number.isFinite(baseMs) ? baseMs : 0, prodMax);
+}
+
+export function areSameCompanyStoreRecords(a: MergeableStoreRecord, b: MergeableStoreRecord): boolean {
+  const idA = String(a.company?.id || a.id || '').trim();
+  const idB = String(b.company?.id || b.id || '').trim();
+  const slugA = normalizeStoreSlugShared(a.slug || a.company?.slug || a.company?.name || '');
+  const slugB = normalizeStoreSlugShared(b.slug || b.company?.slug || b.company?.name || '');
+  const nameFoldA = foldSearchText(a.company?.name || '');
+  const nameFoldB = foldSearchText(b.company?.name || '');
+  const phonesA = getAllPhonesFromRecord(a);
+  const phonesB = getAllPhonesFromRecord(b);
+  const hasPhoneOverlap =
+    phonesA.length > 0 &&
+    phonesB.length > 0 &&
+    phonesA.some((pa) => phonesB.some((pb) => phonesMatch(pa, pb)));
+
+  // If BOTH records carry registered phone numbers and they DO NOT overlap, they are strictly different companies/numbers
+  if (phonesA.length > 0 && phonesB.length > 0 && !hasPhoneOverlap) {
+    return false;
+  }
+
+  // Exact identical IDs: match ONLY if not colliding across different slugs or differing phones
+  if (idA && idB && idA === idB) {
+    if (idA === 'empresa_principal') {
+      if (slugA !== slugB) return false;
+      if (phonesA.length !== phonesB.length) return false;
+      return phonesA.length === 0 || hasPhoneOverlap;
+    }
+    if (
+      slugA &&
+      slugB &&
+      !isPlaceholderStoreTokenShared(slugA) &&
+      !isPlaceholderStoreTokenShared(slugB) &&
+      slugA !== slugB &&
+      !hasPhoneOverlap
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  // Auto-promoted pair between Firestore (store_<slug>_...) and Express/local (empresa_...) when slug and phone both match
+  const isStoreDocA = /^store_/i.test(idA);
+  const isStoreDocB = /^store_/i.test(idB);
+  const isEmpresaDocA = /^empresa_/i.test(idA) && idA !== 'empresa_principal';
+  const isEmpresaDocB = /^empresa_/i.test(idB) && idB !== 'empresa_principal';
+  if (
+    ((isStoreDocA && isEmpresaDocB) || (isStoreDocB && isEmpresaDocA)) &&
+    !isPlaceholderStoreTokenShared(slugA) &&
+    slugA === slugB &&
+    hasPhoneOverlap
+  ) {
+    return true;
+  }
+
+  // Two distinct explicit timestamped/token IDs NEVER belong to the same company, even if slugs/names match
+  const explicitA = isExplicitUniqueStoreIdShared(idA);
+  const explicitB = isExplicitUniqueStoreIdShared(idB);
+  if (explicitA && explicitB) {
+    return false;
+  }
+
+  // One is 'store_<slug>_<tok>' from Firestore and the other is device-local 'empresa_principal' (non-admin device)
+  if ((isStoreDocA && idB === 'empresa_principal') || (isStoreDocB && idA === 'empresa_principal')) {
+    if (!isPlaceholderStoreTokenShared(slugA) && slugA === slugB) {
+      return phonesA.length > 0 && phonesB.length > 0 && hasPhoneOverlap;
+    }
+    return false;
+  }
+
+  // Only merge when at least one side uses a synthetic ID (missing ID or 'empresa_<slug>') AND slugs strictly match
+  const synA = isSyntheticStoreIdShared(idA, slugA);
+  const synB = isSyntheticStoreIdShared(idB, slugB);
+  if (!synA && !synB) return false;
+  if (idA === 'empresa_principal' || idB === 'empresa_principal') return false;
+  if (isPlaceholderStoreTokenShared(slugA) || isPlaceholderStoreTokenShared(slugB)) return false;
+  if (slugA !== slugB) return false;
+
+  if (phonesA.length > 0 && phonesB.length > 0) {
+    return hasPhoneOverlap;
+  }
+  if (phonesA.length !== phonesB.length) {
+    return false;
+  }
+
+  return Boolean(nameFoldA && nameFoldB && nameFoldA === nameFoldB);
+}
+
+export function mergeStoreRecordsPreferRichProducts<T extends MergeableStoreRecord>(records: T[]): T[] {
+  const merged: T[] = [];
+
+  for (const rawInput of records) {
+    if (!rawInput || typeof rawInput !== 'object') continue;
+    const rawSlugHint = rawInput.slug || rawInput.company?.slug || rawInput.company?.name || '';
+    const cleanedRawProducts = stripForeignSeedProducts(rawInput.products, rawSlugHint);
+    const raw: T = {
+      ...rawInput,
+      products: cleanedRawProducts,
+      productsCount: cleanedRawProducts.length
+    };
+    const matchIdx = merged.findIndex((m) => areSameCompanyStoreRecords(m, raw));
+    if (matchIdx < 0) {
+      merged.push({
+        ...raw,
+        products: cleanedRawProducts,
+        productsCount: cleanedRawProducts.length,
+        registeredPhones: getAllPhonesFromRecord(raw)
+      });
+      continue;
+    }
+
+    const ex = merged[matchIdx];
+    const exSlugHint = ex.slug || ex.company?.slug || ex.company?.name || '';
+    const exProds = stripForeignSeedProducts(ex.products, exSlugHint);
+    const rawProds = cleanedRawProducts;
+    const exFresh = getFreshnessTimestampMs({ ...ex, products: exProds });
+    const rawFresh = getFreshnessTimestampMs({ ...raw, products: rawProds });
+    const exIsLocal = ex.source === 'local';
+    const rawIsLocal = raw.source === 'local';
+    const exIsVerified = ex.source === 'verified';
+    const rawIsVerified = raw.source === 'verified';
+
+    // Strict per-company fidelity rule:
+    // 1. Live verified records ALWAYS win for products (even if empty [])
+    // 2. Authoritative remote records ('server' / 'cloud') ALWAYS beat stale 'local' browser caches when remote has a timestamp or ex is empty
+    // 3. Between two remote sources, the newer timestamp wins even if that store legitimately has 0 products
+    // 4. Non-empty fallback ONLY applies if the empty record has no explicit updatedAt or both share the same timestamp
+    let chosenProducts: Product[];
+    if (rawIsVerified && !exIsVerified) {
+      chosenProducts = rawProds;
+    } else if (exIsVerified && !rawIsVerified) {
+      chosenProducts = exProds;
+    } else if (!exIsLocal && rawIsLocal) {
+      chosenProducts = (!ex.updatedAt && exProds.length === 0) ? rawProds : exProds;
+    } else if (exIsLocal && !rawIsLocal) {
+      chosenProducts = (!raw.updatedAt && rawProds.length === 0 && exProds.length > 0) ? exProds : rawProds;
+    } else if (rawFresh > exFresh) {
+      chosenProducts = rawProds;
+    } else if (exFresh > rawFresh) {
+      chosenProducts = exProds;
+    } else if (exProds.length > 0 && rawProds.length === 0) {
+      chosenProducts = exProds;
+    } else if (rawProds.length > 0 && exProds.length === 0) {
+      chosenProducts = rawProds;
+    } else {
+      chosenProducts = rawProds.length >= exProds.length ? rawProds : exProds;
+    }
+
+    const mergedPhones = Array.from(
+      new Set([...getAllPhonesFromRecord(ex), ...getAllPhonesFromRecord(raw)])
+    );
+
+    const exId = String(ex.company?.id || ex.id || '').trim();
+    const rawId = String(raw.company?.id || raw.id || '').trim();
+    const preferRawMeta =
+      (isExplicitUniqueStoreIdShared(rawId) && !isExplicitUniqueStoreIdShared(exId)) ||
+      (isPlaceholderStoreTokenShared(ex.company?.name) && !isPlaceholderStoreTokenShared(raw.company?.name)) ||
+      (rawFresh > exFresh && !isPlaceholderStoreTokenShared(raw.company?.name));
+
+    const preferredId = isExplicitUniqueStoreIdShared(rawId)
+      ? rawId
+      : isExplicitUniqueStoreIdShared(exId)
+      ? exId
+      : (rawId && !isSyntheticStoreIdShared(rawId, raw.slug))
+      ? rawId
+      : (exId || rawId || 'empresa_principal');
+
+    const exSlug = normalizeStoreSlugShared(ex.slug || ex.company?.slug || '');
+    const rawSlug = normalizeStoreSlugShared(raw.slug || raw.company?.slug || '');
+    const preferredSlug =
+      preferRawMeta && !isPlaceholderStoreTokenShared(rawSlug)
+        ? rawSlug
+        : (!isPlaceholderStoreTokenShared(exSlug) ? exSlug : (rawSlug || exSlug || 'loja'));
+
+    const finalProducts = stripForeignSeedProducts(chosenProducts, preferredSlug);
+
+    const baseComp = preferRawMeta ? (raw.company || ex.company) : (ex.company || raw.company);
+    const mergedCompany = {
+      ...(ex.company || {}),
+      ...(raw.company || {}),
+      ...(baseComp || {}),
+      id: preferredId,
+      slug: preferredSlug,
+      name:
+        !isPlaceholderStoreTokenShared(baseComp?.name)
+          ? baseComp?.name
+          : (!isPlaceholderStoreTokenShared(raw.company?.name) ? raw.company?.name : ex.company?.name),
+      phone: baseComp?.phone || ex.company?.phone || raw.company?.phone || mergedPhones[0] || ''
+    };
+
+    const exPs = (ex.paymentSettings || {}) as Record<string, any>;
+    const rawPs = (raw.paymentSettings || {}) as Record<string, any>;
+    const mergedPaymentSettings = {
+      ...exPs,
+      ...rawPs,
+      ...(Object.keys(exPs).length > 0 && !preferRawMeta ? exPs : {}),
+      merchantName: mergedCompany.name || rawPs.merchantName || exPs.merchantName || '',
+      merchantWhatsapp:
+        (preferRawMeta ? rawPs.merchantWhatsapp : exPs.merchantWhatsapp) ||
+        rawPs.merchantWhatsapp ||
+        exPs.merchantWhatsapp ||
+        mergedPhones[0] ||
+        '',
+      sellers:
+        Array.isArray(rawPs.sellers) && rawPs.sellers.length > 0 && (preferRawMeta || !Array.isArray(exPs.sellers) || exPs.sellers.length === 0)
+          ? rawPs.sellers
+          : (Array.isArray(exPs.sellers) && exPs.sellers.length > 0 ? exPs.sellers : (rawPs.sellers || []))
+    };
+
+    const pickSub = (): StoreSubscriptionSnapshot | null => {
+      const sA = ex.subscriptionStatus;
+      const sB = raw.subscriptionStatus;
+      if (!sA) return sB || null;
+      if (!sB) return sA;
+      if (sB.isSubscribed && !sA.isSubscribed) return sB;
+      if (sA.isSubscribed && !sB.isSubscribed) return sA;
+      return rawFresh > exFresh ? sB : sA;
+    };
+
+    const latestUpdatedAt =
+      Math.max(rawFresh, exFresh) > 0
+        ? new Date(Math.max(rawFresh, exFresh)).toISOString()
+        : (ex.updatedAt || raw.updatedAt || null);
+
+    merged[matchIdx] = {
+      ...(preferRawMeta ? raw : ex),
+      id: preferredId,
+      slug: preferredSlug,
+      recordKey: `${preferredId}::${preferredSlug}`,
+      company: mergedCompany,
+      paymentSettings: mergedPaymentSettings,
+      activeSeller: (preferRawMeta ? raw.activeSeller : ex.activeSeller) || raw.activeSeller || ex.activeSeller || null,
+      products: finalProducts,
+      productsCount: finalProducts.length,
+      registeredPhones: mergedPhones,
+      hasPassword: Boolean(ex.hasPassword || raw.hasPassword),
+      subscriptionStatus: pickSub(),
+      updatedAt: latestUpdatedAt,
+      source: ex.source === raw.source ? ex.source : 'merged'
+    };
+  }
+
+  return merged;
 }

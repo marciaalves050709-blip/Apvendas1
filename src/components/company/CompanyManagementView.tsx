@@ -6,14 +6,22 @@ import { getProductImage, CATEGORY_EMOJIS, ALL_ACTIVITY_CATEGORIES } from '../..
 import QRCode from 'qrcode';
 import { AdminShareTestPanel } from '../subscription/AdminShareTestPanel';
 import {
+  areSameCompanyStoreRecords,
   foldSearchText,
   getPublicShareOrigin,
   getPeerAIStudioOrigin,
   formatPhoneQuick,
+  isStaticPublicHost,
   phoneContainsQuery,
   normalizePhoneDigits,
-  classifyStorePaymentStatus
+  classifyStorePaymentStatus,
+  mergeStoreRecordsPreferRichProducts,
+  stripForeignSeedProducts
 } from '../../utils/shareHelper';
+import {
+  fetchFirestoreStoreById,
+  fetchFirestoreStoresByPhone
+} from '../../services/firestoreStores';
 import { 
   Building2, 
   Lock, 
@@ -78,6 +86,7 @@ export const CompanyManagementView: React.FC = () => {
     setIsSellerWhatsappModalOpen,
     currentCompany,
     companies,
+    ownedCompanyIds,
     loadCatalogStoreForAdminTest,
     updateCurrentCompany,
     openShareModal,
@@ -268,6 +277,12 @@ export const CompanyManagementView: React.FC = () => {
   // Search & Category Filter for Costs Table
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
+
+  // Reset product filters whenever switching inspected/active company so all exact products are shown cleanly
+  useEffect(() => {
+    setSearchTerm('');
+    setSelectedCategory('ALL');
+  }, [currentCompany?.id]);
 
   // Inline editing for Cost Price
   const [editingCostId, setEditingCostId] = useState<string | null>(null);
@@ -680,6 +695,33 @@ export const CompanyManagementView: React.FC = () => {
         {/* ======================= TAB 1: CUSTOS & MARGEM ======================= */}
         {activeSubTab === 'costs' && (
           <div className="space-y-4">
+            {/* Bound Company & Phone Ownership Banner */}
+            <div className="bg-indigo-50 border border-indigo-200 rounded-2xl px-4 py-2.5 flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap text-xs">
+                <span className="font-black text-indigo-950">
+                  Produtos vinculados a: {currentCompany?.name || 'Minha Loja'}
+                </span>
+                <span className="px-2 py-0.5 rounded-md bg-white border border-indigo-200 text-indigo-700 font-mono text-[10px] font-bold">
+                  /loja/{currentCompany?.slug || 'loja'}
+                </span>
+                <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 font-mono text-[10px] font-bold flex items-center gap-1">
+                  <Phone className="w-3 h-3" />
+                  <span>
+                    {formatPhoneQuick(activeSeller?.whatsapp || paymentSettings.merchantWhatsapp || currentCompany?.phone) || 'Sem celular vinculado'}
+                  </span>
+                </span>
+              </div>
+              {(isMasterAdmin || isAdmin) && (
+                <button
+                  type="button"
+                  onClick={() => setActiveSubTab('admin-share-test')}
+                  className="text-[11px] font-black text-indigo-700 hover:text-indigo-900 underline cursor-pointer"
+                >
+                  Pesquisar / Trocar Empresa
+                </button>
+              )}
+            </div>
+
             {/* Filter & Search Bar */}
             <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-2xs flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
               <div className="relative flex-1">
@@ -1513,7 +1555,8 @@ export const CompanyManagementView: React.FC = () => {
                   return nameMatch || phoneMatch;
                 });
 
-                // Also search local + server stores (including unpaid & expired 2-day trial companies)
+                // Also search cloud + server + strictly owned local stores (never mix inspected residual caches)
+                const ownedSet = new Set(ownedCompanyIds || []);
                 const localStoreCandidates: any[] = [];
                 try {
                   const storedRaw = localStorage.getItem('appvendas_companies_list_v1');
@@ -1522,6 +1565,7 @@ export const CompanyManagementView: React.FC = () => {
                   const seenIds = new Set<string>();
                   for (const comp of allLocal) {
                     if (!comp?.id || seenIds.has(comp.id)) continue;
+                    if (!ownedSet.has(comp.id) && !(ownedSet.size === 0 && comp.id === currentCompany?.id)) continue;
                     seenIds.add(comp.id);
                     let compSettings: any = {};
                     let compProds: any[] = [];
@@ -1547,21 +1591,23 @@ export const CompanyManagementView: React.FC = () => {
                       paymentSettings: compSettings,
                       products: Array.isArray(compProds) ? compProds : [],
                       registeredPhones: Array.from(new Set(phones)),
-                      subscriptionStatus: compSub
+                      subscriptionStatus: compSub,
+                      updatedAt: comp?.createdAt || null,
+                      source: 'local'
                     });
                   }
                 } catch {}
 
-                const mergedStoreMap = new Map<string, any>();
-                for (const st of [...cloudStores, ...trialServerStores, ...localStoreCandidates]) {
-                  if (!st) continue;
-                  const stName = st.company?.name || st.storeName || st.slug || '';
-                  const stPhones: string[] = Array.isArray(st.registeredPhones) ? st.registeredPhones : [];
-                  if (!stName && stPhones.length === 0) continue;
-                  const key = `${st.company?.id || ''}::${st.slug || foldSearchText(stName)}`;
-                  if (!mergedStoreMap.has(key)) mergedStoreMap.set(key, st);
-                }
-                const storeMatches = Array.from(mergedStoreMap.values()).filter((st) => {
+                const mergedStores = mergeStoreRecordsPreferRichProducts<any>(
+                  [
+                    ...(cloudStores || []).map((cs) => ({ ...cs, source: 'cloud' })),
+                    ...(trialServerStores || []).map((ts) => ({ ...ts, source: 'server' })),
+                    ...localStoreCandidates
+                  ].filter(
+                    (st) => st && (st.company?.name || st.storeName || st.slug || (Array.isArray(st.registeredPhones) && st.registeredPhones.length > 0))
+                  )
+                );
+                const storeMatches = mergedStores.filter((st) => {
                   const names = [st.company?.name, st.paymentSettings?.merchantName, st.company?.ownerName]
                     .map(foldSearchText)
                     .filter(Boolean);
@@ -1640,16 +1686,51 @@ export const CompanyManagementView: React.FC = () => {
                             {(isMasterAdmin || isAdmin) && (
                               <button
                                 type="button"
-                                onClick={() => {
+                                onClick={async () => {
+                                  const stId = String(st.company?.id || '').trim();
+                                  const stSlug = String(st.slug || st.company?.slug || '').trim();
+                                  let liveCloud: any = null;
+                                  let liveServer: any = null;
+                                  if (isFirebaseAdmin) {
+                                    if (stId && stId !== 'empresa_principal') {
+                                      const fc = await fetchFirestoreStoreById(stId).catch(() => null);
+                                      if (fc && areSameCompanyStoreRecords(st, fc)) liveCloud = fc;
+                                    }
+                                    if (!liveCloud && primaryPhone) {
+                                      const byPh = await fetchFirestoreStoresByPhone(primaryPhone).catch(() => []);
+                                      liveCloud = byPh.find((fc) => areSameCompanyStoreRecords(st, fc)) || null;
+                                    }
+                                  }
+                                  if (!isStaticPublicHost() && stSlug) {
+                                    const qp = [
+                                      stId ? `companyId=${encodeURIComponent(stId)}` : '',
+                                      primaryPhone ? `phone=${encodeURIComponent(primaryPhone)}` : '',
+                                      `t=${Date.now()}`
+                                    ].filter(Boolean);
+                                    const r = await fetch(`/api/stores/${encodeURIComponent(stSlug)}?${qp.join('&')}`, { cache: 'no-store' }).catch(() => null);
+                                    if (r && r.ok && (r.headers.get('content-type') || '').includes('application/json')) {
+                                      const j = await r.json().catch(() => null);
+                                      if (j && !j.isPlaceholder && areSameCompanyStoreRecords(st, j)) liveServer = j;
+                                    }
+                                  }
+                                  const mergedExact = mergeStoreRecordsPreferRichProducts<any>([
+                                    ...(liveCloud ? [{ ...liveCloud, source: 'cloud' }] : []),
+                                    ...(liveServer ? [{ ...liveServer, source: 'server' }] : []),
+                                    st
+                                  ])[0] || st;
+                                  const exactProds = stripForeignSeedProducts(
+                                    Array.isArray(mergedExact.products) ? mergedExact.products : [],
+                                    mergedExact.slug || stSlug
+                                  );
                                   loadCatalogStoreForAdminTest({
-                                    company: st.company,
-                                    paymentSettings: st.paymentSettings,
-                                    activeSeller: st.activeSeller,
-                                    products: Array.isArray(st.products) ? st.products : [],
-                                    subscriptionStatus: st.subscriptionStatus
+                                    company: { ...mergedExact.company, slug: mergedExact.slug || stSlug },
+                                    paymentSettings: mergedExact.paymentSettings,
+                                    activeSeller: mergedExact.activeSeller,
+                                    products: exactProds,
+                                    subscriptionStatus: mergedExact.subscriptionStatus
                                   });
                                   setActiveSubTab('costs');
-                                  showToast('success', 'Empresa Aberta!', `"${st.company?.name || st.slug}" (${prodCount} produtos) carregada para conferência.`);
+                                  showToast('success', 'Empresa Aberta!', `"${mergedExact.company?.name || stSlug}" (${exactProds.length} produtos exatos) carregada para conferência.`);
                                 }}
                                 className="px-2.5 py-1.5 bg-cyan-600 hover:bg-cyan-700 text-white rounded-lg text-[11px] font-black cursor-pointer"
                               >

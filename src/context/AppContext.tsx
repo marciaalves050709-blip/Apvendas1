@@ -31,7 +31,17 @@ import {
   INITIAL_SHIFT,
   DEMO_PRODUCTS
 } from '../data/mockDisposables';
-import { syncStoreToServer, StoreSubscriptionSnapshot, getPeerAIStudioOrigin } from '../utils/shareHelper';
+import {
+  syncStoreToServer,
+  StoreSubscriptionSnapshot,
+  getPeerAIStudioOrigin,
+  phonesMatch,
+  collectCompanyPhones,
+  areSameCompanyStoreRecords,
+  isForeignSeedProductList,
+  stripForeignSeedProducts,
+  isRootMaquiagemTopSlug
+} from '../utils/shareHelper';
 import { CLIENT_APP_VERSION, isVersionNewer } from '../config/version';
 import {
   subscribeToAuthState,
@@ -42,6 +52,10 @@ import {
 } from '../firebase';
 import {
   FirestoreStoreRecord,
+  cleanupContaminatedFirestoreStores,
+  fetchAllFirestoreStoresOnce,
+  fetchFirestoreStoreById,
+  fetchFirestoreStoresByPhone,
   fetchPublicCatalogFromFirestore,
   subscribeAllFirestoreStores,
   upsertExtendedTrialToFirestore,
@@ -433,6 +447,36 @@ const DEFAULT_PAYMENT_SETTINGS: PaymentSettings = {
   soundEnabled: true,
   sellers: DEFAULT_SELLERS,
   activeSellerId: 'vendedor_principal',
+};
+
+const normalizeStoreSlugModule = (str?: string): string => {
+  if (!str) return '';
+  return str
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .trim();
+};
+
+const isRootMaquiagemTopTenant = (compId?: string | null, compObj?: Partial<CompanyAccount> | null): boolean => {
+  if (compId !== DEFAULT_COMPANY_ID) return false;
+  const slug = normalizeStoreSlugModule(compObj?.slug || compObj?.name || '');
+  return isRootMaquiagemTopSlug(slug);
+};
+
+const getProductsMaxUpdatedMs = (list?: Product[] | null): number => {
+  if (!Array.isArray(list) || list.length === 0) return 0;
+  let maxMs = 0;
+  for (const p of list) {
+    if (p?.updatedAt) {
+      const t = new Date(p.updatedAt).getTime();
+      if (Number.isFinite(t) && t > maxMs) maxMs = t;
+    }
+  }
+  return maxMs;
 };
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -989,13 +1033,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const targetNormalized = normalizeStoreSlug(rawUrlStore);
       const urlDisplayNorm = normalizeStoreSlug(initialUrlParams?.get('nome') || rawUrlStore);
       const urlCompId = initialUrlParams?.get('id') || initialUrlParams?.get('empresa') || (!ssrInitialStore?.isPlaceholder ? ssrInitialStore?.company?.id : '');
+      const hasExplicitUrlCompId = Boolean(urlCompId && !isPlaceholderCompanyName(urlCompId));
       const isDefaultPlaceholder = (c: CompanyAccount) => isPlaceholderCompanyName(c.name);
       const found = companies.find(c =>
-        (targetNormalized && (normalizeStoreSlug(c.slug) === targetNormalized || normalizeStoreSlug(c.name) === targetNormalized)) ||
-        (urlDisplayNorm && normalizeStoreSlug(c.name) === urlDisplayNorm) ||
+        (hasExplicitUrlCompId && c.id === urlCompId) ||
+        (!hasExplicitUrlCompId && targetNormalized && (normalizeStoreSlug(c.slug) === targetNormalized || normalizeStoreSlug(c.name) === targetNormalized)) ||
+        (!hasExplicitUrlCompId && urlDisplayNorm && normalizeStoreSlug(c.name) === urlDisplayNorm) ||
         (urlCompId && c.id === urlCompId && (isDefaultPlaceholder(c) || normalizeStoreSlug(c.name) === urlDisplayNorm))
       );
       if (found) return found.id;
+      if (hasExplicitUrlCompId) return urlCompId;
       return `empresa_${targetNormalized || Date.now()}`;
     }
     if (!initialHasRegisteredCompany) return DEFAULT_COMPANY_ID;
@@ -1108,7 +1155,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const parsed = JSON.parse(tenantSaved);
         return normalizeSettings(parsed);
       }
-      if (activeCompanyId === DEFAULT_COMPANY_ID && initialHasRegisteredCompany && initialOwnedCompanyIds.includes(DEFAULT_COMPANY_ID)) {
+      if (isRootMaquiagemTopTenant(activeCompanyId, currentCompany) && initialHasRegisteredCompany && initialOwnedCompanyIds.includes(DEFAULT_COMPANY_ID)) {
         const saved = localStorage.getItem(STORAGE_KEYS.PAYMENT_SETTINGS);
         if (saved) {
           const parsed = JSON.parse(saved);
@@ -1123,11 +1170,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Products state (isolated per company, supports shared catalog unpack & SSR short-link hydration)
   const [products, setProducts] = useState<Product[]>(() => {
+    const initialSlugHint = currentCompany?.slug || currentCompany?.name || '';
     if (ssrInitialStore && Array.isArray(ssrInitialStore.products) && ssrInitialStore.products.length > 0) {
+      const ssrSlugHint = ssrInitialStore.slug || ssrInitialStore.company?.slug || ssrInitialStore.company?.name || initialSlugHint;
+      const cleanedSsr = stripForeignSeedProducts(ssrInitialStore.products, ssrSlugHint);
       try {
-        localStorage.setItem(getTenantKey('products', activeCompanyId), JSON.stringify(ssrInitialStore.products));
+        localStorage.setItem(getTenantKey('products', activeCompanyId), JSON.stringify(cleanedSsr));
       } catch {}
-      return ssrInitialStore.products;
+      return cleanedSsr;
     }
 
     // Check if products are passed directly in URL from a promotional shared link
@@ -1237,10 +1287,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (parsed.length === 1 && parsed[0]?.name === 'Sal') {
             return [];
           }
-          return parsed;
+          const cleaned = stripForeignSeedProducts(parsed, initialSlugHint);
+          if (cleaned.length !== parsed.length) {
+            try {
+              localStorage.setItem(getTenantKey('products', activeCompanyId), JSON.stringify(cleaned));
+            } catch {}
+          }
+          return cleaned;
         }
       }
-      if (activeCompanyId === DEFAULT_COMPANY_ID && !rawUrlStore && initialHasRegisteredCompany && initialOwnedCompanyIds.includes(DEFAULT_COMPANY_ID)) {
+      if (isRootMaquiagemTopTenant(activeCompanyId, currentCompany) && !rawUrlStore && initialHasRegisteredCompany && initialOwnedCompanyIds.includes(DEFAULT_COMPANY_ID)) {
         const saved = localStorage.getItem(STORAGE_KEYS.PRODUCTS);
         if (saved) {
           try {
@@ -2366,7 +2422,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const targetId = urlCompId || activeCompanyId;
             try {
               localStorage.setItem(getTenantKey('products', targetId), JSON.stringify(urlParsedProducts));
-              if (targetId === DEFAULT_COMPANY_ID) {
+              if (isRootMaquiagemTopTenant(targetId, companies.find(c => c.id === targetId))) {
                 localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(urlParsedProducts));
               }
             } catch {}
@@ -2376,17 +2432,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
 
+      const hasExplicitUrlCompId = Boolean(urlCompId && !isPlaceholderCompanyName(urlCompId));
       const matchingCompany = companies.find(c => {
+        if (hasExplicitUrlCompId && c.id === urlCompId) return true;
+        if (hasExplicitUrlCompId) return false;
         const cNorm = normalizeStoreSlug(c.name);
         const sNorm = normalizeStoreSlug(c.slug);
         return (targetUrlSlug && (cNorm === targetUrlSlug || sNorm === targetUrlSlug)) ||
           (urlCompId && c.id === urlCompId && (isPlaceholderCompanyName(c.name) || cNorm === targetUrlSlug));
       });
-      const resolvedUrlCompId = matchingCompany?.id || (targetUrlSlug ? `empresa_${targetUrlSlug}` : (urlCompId || activeCompanyId));
+      const resolvedUrlCompId =
+        matchingCompany?.id ||
+        (hasExplicitUrlCompId
+          ? urlCompId
+          : (targetUrlSlug
+              ? (targetUrlSlug.startsWith('empresa_') ? targetUrlSlug : `empresa_${targetUrlSlug}`)
+              : (urlCompId || activeCompanyId)));
       const isOwnedUrlStore = ownedCompanyIdsRef.current.includes(resolvedUrlCompId);
 
       if (resolvedUrlCompId && resolvedUrlCompId !== activeCompanyId) {
+        stateSyncedCompanyIdRef.current = resolvedUrlCompId;
+        activeCompanyIdRef.current = resolvedUrlCompId;
         setActiveCompanyId(resolvedUrlCompId);
+        if (urlParsedProducts.length === 0) {
+          try {
+            const targetSavedProds = localStorage.getItem(getTenantKey('products', resolvedUrlCompId));
+            const parsedTargetProds = targetSavedProds ? JSON.parse(targetSavedProds) : [];
+            const rawTargetProds = Array.isArray(parsedTargetProds) ? parsedTargetProds : [];
+            const safeProds = stripForeignSeedProducts(
+              rawTargetProds,
+              targetUrlSlug || matchingCompany?.slug || matchingCompany?.name || ''
+            );
+            if (safeProds.length !== rawTargetProds.length) {
+              try {
+                localStorage.setItem(getTenantKey('products', resolvedUrlCompId), JSON.stringify(safeProds));
+              } catch {}
+            }
+            productsRef.current = safeProds;
+            setProducts(safeProds);
+          } catch {
+            productsRef.current = [];
+            setProducts([]);
+          }
+        }
         if (isOwnedUrlStore) {
           try { localStorage.setItem(STORAGE_ACTIVE_COMPANY_KEY, resolvedUrlCompId); } catch {}
         }
@@ -2520,7 +2608,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             return;
           }
 
-          const matchesOwnRegistered = isRootAppLaunch && hasRegisteredCompanyRef.current && (
+          const incomingPhones = collectCompanyPhones(
+            data.company || {},
+            data.paymentSettings,
+            data.activeSeller
+          ).map(e => e.phone);
+          const urlPhoneConflict = Boolean(
+            urlPhoneDigits.length >= 8 &&
+            incomingPhones.length > 0 &&
+            !incomingPhones.some(ip => phonesMatch(ip, urlPhoneDigits))
+          );
+          const ownPhoneConflict = Boolean(
+            isRootAppLaunch &&
+            currentCompany?.phone &&
+            incomingPhones.length > 0 &&
+            !incomingPhones.some(ip => phonesMatch(ip, currentCompany.phone))
+          );
+          const matchesOwnRegistered = isRootAppLaunch && hasRegisteredCompanyRef.current && !ownPhoneConflict && (
             data.company?.id === activeCompanyId ||
             (!data.company?.id && normalizeStoreSlug(data.slug || data.company?.name) === ownCompanySlug)
           );
@@ -2530,7 +2634,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             activeCompanyId !== DEFAULT_COMPANY_ID &&
             data.company.id !== activeCompanyId
           );
-          const incomingMatchesCurrent = !hasIdConflict && Boolean(cleanUrlStoreSlug || urlCompId || pathShortCode || matchesOwnRegistered);
+          const incomingMatchesCurrent = !hasIdConflict && !urlPhoneConflict && !ownPhoneConflict && Boolean(cleanUrlStoreSlug || urlCompId || pathShortCode || matchesOwnRegistered);
           if (!incomingMatchesCurrent) return;
 
           if (data.hasPassword) {
@@ -2540,19 +2644,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const serverMs = data.updatedAt ? new Date(data.updatedAt).getTime() : 0;
           const urlInfo = urlCatalogInfoRef.current;
 
+          const scrubbedDataProducts = Array.isArray(data.products)
+            ? stripForeignSeedProducts(
+                data.products,
+                data.slug || data.company?.slug || data.company?.name || cleanUrlStoreSlug || ownCompanySlug
+              )
+            : null;
+          const hadRecentLocalMutation = Date.now() - lastLocalMutationAtRef.current < 15000;
+
           if (urlParsedProducts.length > 0) {
-            const serverHasProducts = Array.isArray(data.products) && data.products.length > 0;
-            const shouldPreferServer = serverHasProducts && (
+            const serverHasProducts = Array.isArray(scrubbedDataProducts) && scrubbedDataProducts.length > 0;
+            const shouldPreferServer = !hadRecentLocalMutation && serverHasProducts && (
               !urlInfo.hasExplicitVersion ||
               serverMs >= urlInfo.urlVersion
             );
-            if (shouldPreferServer) {
-              if (data.products.length === 1 && data.products[0]?.name === 'Sal') return;
+            if (shouldPreferServer && scrubbedDataProducts) {
+              if (scrubbedDataProducts.length === 1 && scrubbedDataProducts[0]?.name === 'Sal') return;
               urlCatalogInfoRef.current.hasUrlProducts = false;
-              setProducts(data.products);
+              productsRef.current = scrubbedDataProducts;
+              setProducts(scrubbedDataProducts);
               const targetCompId = data.company?.id || urlCompId || activeCompanyId;
               try {
-                localStorage.setItem(getTenantKey('products', targetCompId), JSON.stringify(data.products));
+                localStorage.setItem(getTenantKey('products', targetCompId), JSON.stringify(scrubbedDataProducts));
               } catch {}
             } else if (!serverHasProducts) {
               const compObj: CompanyAccount = data.company?.name ? { ...data.company, name: incomingName || data.company.name } : {
@@ -2574,20 +2687,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 pixKey: params.get('pix') || paymentSettings.pixKey,
               }, activeSeller, urlParsedProducts).catch(() => {});
             }
-          } else if (Array.isArray(data.products)) {
-            if (data.products.length === 1 && data.products[0]?.name === 'Sal') {
+          } else if (Array.isArray(scrubbedDataProducts)) {
+            if (scrubbedDataProducts.length === 1 && scrubbedDataProducts[0]?.name === 'Sal') {
               return;
             }
-            if (data.products.length > 0 || cleanUrlStoreSlug || pathShortCode) {
+            const allowMountProductApply =
+              (!hadRecentLocalMutation || serverMs > lastLocalMutationAtRef.current + 1000) &&
+              (scrubbedDataProducts.length > 0 || cleanUrlStoreSlug || pathShortCode);
+            if (allowMountProductApply) {
+              productsRef.current = scrubbedDataProducts;
               setProducts(prev => {
                 const prevStr = JSON.stringify(prev);
-                const newStr = JSON.stringify(data.products);
-                return prevStr === newStr ? prev : data.products;
+                const newStr = JSON.stringify(scrubbedDataProducts);
+                return prevStr === newStr ? prev : scrubbedDataProducts;
               });
               const targetCompId = data.company?.id || urlCompId || activeCompanyId;
               try {
-                localStorage.setItem(getTenantKey('products', activeCompanyId), JSON.stringify(data.products));
-                localStorage.setItem(getTenantKey('products', targetCompId), JSON.stringify(data.products));
+                localStorage.setItem(getTenantKey('products', targetCompId), JSON.stringify(scrubbedDataProducts));
+                if (targetCompId === activeCompanyId) {
+                  localStorage.setItem(getTenantKey('products', activeCompanyId), JSON.stringify(scrubbedDataProducts));
+                }
               } catch {}
             }
           }
@@ -2596,7 +2715,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const targetCompId = data.company.id || urlCompId || activeCompanyId;
             const resolvedCompName = incomingName || data.company.name;
             const resolvedCompSlug = data.slug || normalizeStoreSlug(resolvedCompName) || data.company.slug;
-            const targetIsOwned = ownedCompanyIdsRef.current.includes(targetCompId) || ownedCompanyIdsRef.current.includes(activeCompanyId);
+            const targetIsOwned = ownedCompanyIdsRef.current.includes(targetCompId) || (targetCompId === activeCompanyId && ownedCompanyIdsRef.current.includes(activeCompanyId));
             setCompanies(prev => {
               const idx = prev.findIndex(c => c.id === targetCompId || (isRootAppLaunch && normalizeStoreSlug(c.slug) === normalizeStoreSlug(resolvedCompSlug)));
               if (idx >= 0) {
@@ -2622,7 +2741,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               return next;
             });
             if (targetCompId && targetCompId !== activeCompanyId) {
+              stateSyncedCompanyIdRef.current = targetCompId;
+              activeCompanyIdRef.current = targetCompId;
               setActiveCompanyId(targetCompId);
+              if (!Array.isArray(data.products)) {
+                try {
+                  const targetSavedProds = localStorage.getItem(getTenantKey('products', targetCompId));
+                  const parsedTargetProds = targetSavedProds ? JSON.parse(targetSavedProds) : [];
+                  const safeProds = Array.isArray(parsedTargetProds) ? parsedTargetProds : [];
+                  productsRef.current = safeProds;
+                  setProducts(safeProds);
+                } catch {
+                  productsRef.current = [];
+                  setProducts([]);
+                }
+              }
               if (targetIsOwned) {
                 try { localStorage.setItem(STORAGE_ACTIVE_COMPANY_KEY, targetCompId); } catch {}
               }
@@ -2666,7 +2799,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               };
               try {
                 localStorage.setItem(getTenantKey('payment_settings', targetCompId), JSON.stringify(next));
-                localStorage.setItem(getTenantKey('payment_settings', activeCompanyId), JSON.stringify(next));
+                if (targetCompId === activeCompanyId) {
+                  localStorage.setItem(getTenantKey('payment_settings', activeCompanyId), JSON.stringify(next));
+                }
               } catch {}
               return JSON.stringify(ps) === JSON.stringify(next) ? ps : next;
             });
@@ -2683,6 +2818,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   currentCompanyRef.current = currentCompany;
   const activeCompanyIdRef = useRef<string>(activeCompanyId);
   activeCompanyIdRef.current = activeCompanyId;
+  const stateSyncedCompanyIdRef = useRef<string>(activeCompanyId);
+  const adminInspectedCompanyIdRef = useRef<string | null>(null);
+  const adminInspectedDirtyRef = useRef<boolean>(false);
+  const adminInspectedPhonesRef = useRef<string[]>([]);
+  const isFirebaseAdminRef = useRef<boolean>(isFirebaseAdmin);
+  isFirebaseAdminRef.current = isFirebaseAdmin;
   const paymentSettingsRef = useRef<PaymentSettings>(paymentSettings);
   paymentSettingsRef.current = paymentSettings;
   const isAdminRef = useRef<boolean>(isAdmin);
@@ -2693,6 +2834,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const refreshStoreCatalogRef = useRef<(() => Promise<boolean>) | null>(null);
   const lastSseActivityRef = useRef<number>(Date.now());
   const forceReconnectSseRef = useRef<(() => void) | null>(null);
+  const lastLocalMutationAtRef = useRef<number>(0);
 
   const applyIncomingStorePayload = (
     storeData: any,
@@ -2740,18 +2882,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const incomingPrevSlugs: string[] = Array.isArray(opts?.previousSlugs)
         ? opts.previousSlugs
         : (Array.isArray(storeData.previousSlugs) ? storeData.previousSlugs : []);
+      const incomingPhones = Array.from(new Set([
+        ...(Array.isArray(storeData.registeredPhones) ? storeData.registeredPhones : []),
+        ...collectCompanyPhones(storeData.company || {}, storeData.paymentSettings, storeData.activeSeller).map(e => e.phone)
+      ].filter(Boolean)));
 
-      // Strict tenant ID conflict block: never overwrite an owned workspace with another tenant sharing a name
+      // Strict tenant ID + phone conflict block: never overwrite an owned or admin-inspected workspace with another tenant sharing a name
       const isOwnedActive = ownedCompanyIdsRef.current.includes(activeId);
+      const isInspectedActive = Boolean(adminInspectedCompanyIdRef.current && adminInspectedCompanyIdRef.current === activeId);
+      const isRootPrincipal = isRootMaquiagemTopTenant(activeId, activeComp);
       const hasTenantConflict = Boolean(
         incomingCompId &&
         activeId &&
-        activeId !== DEFAULT_COMPANY_ID &&
         incomingCompId !== activeId &&
-        (isOnRootUrl || isOwnedActive)
+        (activeId !== DEFAULT_COMPANY_ID || isRootPrincipal || isInspectedActive || isCompanyAreaUnlockedRef.current) &&
+        (isOnRootUrl || isOwnedActive || isInspectedActive || isCompanyAreaUnlockedRef.current)
       );
-      if (hasTenantConflict && !opts?.fromShortCode) {
+      if (hasTenantConflict && (!opts?.fromShortCode || isInspectedActive || isCompanyAreaUnlockedRef.current)) {
         return false;
+      }
+      if (isInspectedActive) {
+        if (incomingCompId && incomingCompId !== activeId) {
+          return false;
+        }
+        if (!incomingCompId && incomingSlug && ownSlug && incomingSlug !== ownSlug) {
+          return false;
+        }
+        const inspPhones = adminInspectedPhonesRef.current.length > 0
+          ? adminInspectedPhonesRef.current
+          : (activeComp?.phone ? [activeComp.phone] : []);
+        if (inspPhones.length > 0 && incomingPhones.length > 0) {
+          const overlaps = inspPhones.some(ip => incomingPhones.some(inp => phonesMatch(ip, inp)));
+          if (!overlaps) return false;
+        }
+      }
+      if (!isInspectedActive && curUrlZap.length >= 8 && incomingPhones.length > 0) {
+        const overlapsUrlZap = incomingPhones.some(inp => phonesMatch(inp, curUrlZap));
+        if (!overlapsUrlZap) return false;
+      }
+      if (!isInspectedActive && isOwnedActive && activeComp?.phone && incomingPhones.length > 0) {
+        const overlapsOwnPhone = incomingPhones.some(inp => phonesMatch(inp, activeComp.phone));
+        if (!overlapsOwnPhone && isOnRootUrl) return false;
       }
 
       const matchesSlug = (targetNorm: string, targetClean: string) => {
@@ -2765,14 +2936,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
       };
 
+      const urlZapAllowed = Boolean(
+        curUrlZap.length >= 8 &&
+        opts?.fromPhone !== false &&
+        (incomingPhones.length === 0 || incomingPhones.some(inp => phonesMatch(inp, curUrlZap)))
+      );
+
       const isMatch = Boolean(
         opts?.fromShortCode ||
         opts?.fromPhone ||
-        (curUrlZap.length >= 8 && opts?.fromPhone !== false) ||
-        (curUrlLoja && matchesSlug(curUrlSlug, curUrlClean)) ||
+        urlZapAllowed ||
+        (!isInspectedActive && curUrlLoja && matchesSlug(curUrlSlug, curUrlClean)) ||
         (incomingCompId && incomingCompId === activeId) ||
-        (!isOnRootUrl && curUrlLoja && storeData.company?.name && matchesSlug(normalizeStoreSlug(storeData.company.name), cleanSlugAlphanumeric(storeData.company.name))) ||
-        (isOnRootUrl && hasRegisteredCompanyRef.current && !activeNameIsPlaceholder && matchesSlug(ownSlug, ownClean))
+        (!isInspectedActive && !isOnRootUrl && curUrlLoja && storeData.company?.name && matchesSlug(normalizeStoreSlug(storeData.company.name), cleanSlugAlphanumeric(storeData.company.name))) ||
+        ((isOnRootUrl || isInspectedActive) && hasRegisteredCompanyRef.current && !activeNameIsPlaceholder && matchesSlug(ownSlug, ownClean))
       );
 
       if (!isMatch) return false;
@@ -2785,12 +2962,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setServerHasPassword(true);
       }
 
-      const incomingProducts: Product[] | null = Array.isArray(storeData.products) ? storeData.products : null;
       const incomingCompany = storeData.company && storeData.company.name ? storeData.company : null;
       const resolvedCompName = incomingCompany && !isPlaceholderCompanyName(incomingCompany.name)
         ? incomingCompany.name
         : activeComp?.name;
       const resolvedSlug = normalizeStoreSlug(storeData.slug || incomingCompany?.slug || resolvedCompName) || activeComp?.slug;
+      const storageTargetId = incomingCompId || activeId;
+
+      const rawIncomingProducts: Product[] | null = Array.isArray(storeData.products) ? storeData.products : null;
+      const incomingProducts: Product[] | null = rawIncomingProducts !== null
+        ? stripForeignSeedProducts(rawIncomingProducts, resolvedSlug || incomingSlug)
+        : null;
+
+      // Freshness & mutation cooldown guard: never let an older poll or fallback overwrite a newer local product edit
+      const incomingUpdatedTs = storeData.updatedAt ? new Date(storeData.updatedAt).getTime() : 0;
+      const localProdMaxTs = getProductsMaxUpdatedMs(productsRef.current);
+      const isWithinLocalMutationCooldown =
+        lastLocalMutationAtRef.current > 0 && Date.now() - lastLocalMutationAtRef.current < 15000;
+      const incomingIsStaleAgainstMutation =
+        isWithinLocalMutationCooldown &&
+        (!incomingUpdatedTs || incomingUpdatedTs <= lastLocalMutationAtRef.current + 1000);
+      const incomingIsOlderThanLocal =
+        localProdMaxTs > 0 &&
+        incomingUpdatedTs > 0 &&
+        incomingUpdatedTs + 1500 < localProdMaxTs;
+      const inspectedEmptyFallback =
+        isInspectedActive &&
+        !adminInspectedDirtyRef.current &&
+        productsRef.current.length > 0 &&
+        incomingProducts !== null &&
+        incomingProducts.length === 0 &&
+        (!incomingUpdatedTs || incomingUpdatedTs <= localProdMaxTs);
+      const allowIncomingProductsApply =
+        incomingProducts !== null &&
+        !incomingIsStaleAgainstMutation &&
+        !incomingIsOlderThanLocal &&
+        !inspectedEmptyFallback;
 
       let resolvedSettingsForSig: PaymentSettings = paymentSettingsRef.current;
       let resolvedSellerIdForSig = paymentSettingsRef.current.activeSellerId || 'vendedor_principal';
@@ -2833,30 +3040,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         setPaymentSettings(prev => (JSON.stringify(prev) === JSON.stringify(nextPs) ? prev : nextPs));
         try {
-          localStorage.setItem(getTenantKey('payment_settings', activeId), JSON.stringify(nextPs));
-          if (incomingCompId && incomingCompId !== activeId) {
-            localStorage.setItem(getTenantKey('payment_settings', incomingCompId), JSON.stringify(nextPs));
-          }
-          if (activeId === DEFAULT_COMPANY_ID || incomingCompId === DEFAULT_COMPANY_ID) {
+          localStorage.setItem(getTenantKey('payment_settings', storageTargetId), JSON.stringify(nextPs));
+          if (storageTargetId === DEFAULT_COMPANY_ID && resolvedSlug === 'maquiagemtop') {
             localStorage.setItem(STORAGE_KEYS.PAYMENT_SETTINGS, JSON.stringify(nextPs));
           }
         } catch {}
       }
 
-      const nextProductsForSig = incomingProducts !== null ? incomingProducts : productsRef.current;
+      const nextProductsForSig = allowIncomingProductsApply ? incomingProducts! : productsRef.current;
 
       // Update auto-sync signature BEFORE applying React state so remote updates never echo back to server
       try {
         lastSyncedSignatureRef.current = JSON.stringify({
           companyId: activeComp?.id || activeId,
           companyName: resolvedCompName,
+          companyPhone: incomingCompany?.phone || activeComp?.phone || '',
           paymentSettings: resolvedSettingsForSig,
           activeSellerId: resolvedSellerIdForSig,
           products: nextProductsForSig
         });
       } catch {}
 
-      if (incomingProducts !== null) {
+      if (allowIncomingProductsApply && incomingProducts !== null) {
+        stateSyncedCompanyIdRef.current = activeId;
+        productsRef.current = incomingProducts;
         setProducts(prevProducts => {
           const prevStr = JSON.stringify(prevProducts);
           const newStr = JSON.stringify(incomingProducts);
@@ -2864,11 +3071,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return incomingProducts;
         });
         try {
-          localStorage.setItem(getTenantKey('products', activeId), JSON.stringify(incomingProducts));
-          if (incomingCompId && incomingCompId !== activeId) {
-            localStorage.setItem(getTenantKey('products', incomingCompId), JSON.stringify(incomingProducts));
-          }
-          if (activeId === DEFAULT_COMPANY_ID || incomingCompId === DEFAULT_COMPANY_ID) {
+          localStorage.setItem(getTenantKey('products', storageTargetId), JSON.stringify(incomingProducts));
+          if (storageTargetId === DEFAULT_COMPANY_ID && resolvedSlug === 'maquiagemtop') {
             localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(incomingProducts));
           }
         } catch {}
@@ -3057,14 +3261,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const curId = activeCompanyIdRef.current;
       const prodKey = getTenantKey('products', curId);
       const psKey = getTenantKey('payment_settings', curId);
-      if (ev.key === prodKey || (curId === DEFAULT_COMPANY_ID && ev.key === STORAGE_KEYS.PRODUCTS)) {
+      const isRootCur = isRootMaquiagemTopTenant(curId, currentCompanyRef.current);
+      if (ev.key === prodKey || (isRootCur && ev.key === STORAGE_KEYS.PRODUCTS)) {
         try {
           const parsed = JSON.parse(ev.newValue);
           if (Array.isArray(parsed)) {
             setProducts(prev => (JSON.stringify(prev) === JSON.stringify(parsed) ? prev : parsed));
           }
         } catch {}
-      } else if (ev.key === psKey || (curId === DEFAULT_COMPANY_ID && ev.key === STORAGE_KEYS.PAYMENT_SETTINGS) || ev.key === STORAGE_COMPANIES_KEY) {
+      } else if (ev.key === psKey || (isRootCur && ev.key === STORAGE_KEYS.PAYMENT_SETTINGS) || ev.key === STORAGE_COMPANIES_KEY) {
         refreshStoreCatalogRef.current?.().catch(() => {});
       }
     };
@@ -3124,7 +3329,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         unsubStores = subscribeAllFirestoreStores(
           (stores) => {
-            setCloudStores(stores);
+            setCloudStores(
+              stores.map((st) => {
+                const cleaned = stripForeignSeedProducts(st.products, st.slug || st.company?.slug || st.company?.name);
+                return cleaned.length === st.products.length
+                  ? st
+                  : { ...st, products: cleaned, productsCount: cleaned.length };
+              })
+            );
           },
           () => {}
         );
@@ -3151,7 +3363,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           syncedTenantBgSigRef.current.clear();
           syncAllLocalTenantsRef.current?.().catch(() => {});
 
-          // Seed any existing local extended trials + backend catalog stores to cloud
+          // Seed any existing local extended trials + clean contaminated Firestore docs + seed missing stores
           try {
             const savedExt = localStorage.getItem(STORAGE_EXTENDED_TRIAL_CLIENTS_KEY);
             if (savedExt) {
@@ -3166,20 +3378,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }
           } catch {}
 
-          fetch(`/api/admin/stores-catalog?t=${Date.now()}`, { cache: 'no-store' })
-            .then((r) => (r.ok && (r.headers.get('content-type') || '').includes('application/json') ? r.json() : null))
-            .then(async (res) => {
+          cleanupContaminatedFirestoreStores()
+            .catch(() => ({ cleanedDocs: 0, deletedDuplicates: 0 }))
+            .then(() =>
+              Promise.all([
+                fetch(`/api/admin/stores-catalog?t=${Date.now()}`, { cache: 'no-store' })
+                  .then((r) => (r.ok && (r.headers.get('content-type') || '').includes('application/json') ? r.json() : null))
+                  .catch(() => null),
+                fetchAllFirestoreStoresOnce().catch(() => [] as FirestoreStoreRecord[])
+              ])
+            )
+            .then(async ([res, existingCloud]) => {
               if (res && Array.isArray(res.stores)) {
+                const cloudList = Array.isArray(existingCloud) ? existingCloud : [];
                 for (const st of res.stores) {
                   if (!st?.company?.name || st.isPlaceholder) continue;
+                  const alreadyInCloud = cloudList.some((cs) => areSameCompanyStoreRecords(cs, st));
+                  if (alreadyInCloud) continue;
+                  const stSlug = normalizeStoreSlug(st.slug || st.company?.slug || st.company?.name || '');
+                  const rawProds = Array.isArray(st.products) ? st.products : [];
+                  const safeSeedProducts = stripForeignSeedProducts(rawProds, stSlug);
                   await syncStoreToFirestore(
                     st.company,
                     st.paymentSettings,
                     st.activeSeller,
-                    Array.isArray(st.products) ? st.products : [],
+                    safeSeedProducts,
                     {
                       subscriptionStatus: st.subscriptionStatus || undefined,
-                      hasPassword: Boolean(st.hasPassword)
+                      hasPassword: Boolean(st.hasPassword),
+                      onlyIfMissing: true
                     }
                   ).catch(() => {});
                 }
@@ -3234,17 +3461,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       for (const comp of candidateCompanies) {
+        if (
+          adminInspectedCompanyIdRef.current &&
+          comp.id === adminInspectedCompanyIdRef.current &&
+          !adminInspectedDirtyRef.current
+        ) {
+          continue;
+        }
         const isCurrent = comp.id === activeCompanyIdRef.current;
         const tenantSettings: PaymentSettings = isCurrent
           ? paymentSettingsRef.current
           : (readLS(getTenantKey('payment_settings', comp.id)) ||
              readLS(`appvendas_tenant_${comp.id}_payment_settings`) ||
              DEFAULT_PAYMENT_SETTINGS);
-        const tenantProducts: Product[] = isCurrent
+        const rawTenantProducts: Product[] = isCurrent
           ? productsRef.current
           : (readLS(getTenantKey('products', comp.id)) ||
              readLS(`appvendas_tenant_${comp.id}_products`) ||
              []);
+        const tenantProducts: Product[] = stripForeignSeedProducts(
+          Array.isArray(rawTenantProducts) ? rawTenantProducts : [],
+          comp.slug || comp.name
+        );
+        if (Array.isArray(rawTenantProducts) && tenantProducts.length !== rawTenantProducts.length) {
+          try {
+            localStorage.setItem(getTenantKey('products', comp.id), JSON.stringify(tenantProducts));
+          } catch {}
+        }
         const tenantSeller: SellerProfile | undefined = isCurrent
           ? activeSellerRef.current
           : (Array.isArray(tenantSettings?.sellers) && tenantSettings.sellers.length > 0
@@ -3264,12 +3507,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           continue;
         }
 
+        const prodsHash = tenantProducts.map((p) => `${p.id}:${p.updatedAt || ''}:${p.salePrice}:${p.currentStock}`).join('|');
         const sig = JSON.stringify({
           id: comp.id,
           name: comp.name,
           phone: comp.phone,
           mw: tenantSettings?.merchantWhatsapp,
           prodsLen: tenantProducts.length,
+          prodsHash,
           sub: tenantSub?.isSubscribed,
           trialStart: tenantSub?.trialStartDate
         });
@@ -3443,8 +3688,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [currentCompany?.name, currentCompany?.slug, paymentSettings?.activeSellerId]);
 
-  // Sync to local storage per-tenant (Multi-tenant isolation)
+  // Sync to local storage per-tenant (Multi-tenant isolation — never write previous company state during activeCompanyId switches)
   useEffect(() => {
+    if (stateSyncedCompanyIdRef.current !== activeCompanyId) return;
     try {
       const tenantKey = getTenantKey('products', activeCompanyId);
       if (products.length === 0 && !hasMerchantMutationRef.current) {
@@ -3457,7 +3703,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
       localStorage.setItem(tenantKey, JSON.stringify(products));
-      if (activeCompanyId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
+      if (isRootMaquiagemTopTenant(activeCompanyId, currentCompanyRef.current) && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(products));
       }
     } catch {
@@ -3466,9 +3712,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [products, activeCompanyId]);
 
   useEffect(() => {
+    if (stateSyncedCompanyIdRef.current !== activeCompanyId) return;
     try {
       localStorage.setItem(getTenantKey('sales', activeCompanyId), JSON.stringify(sales));
-      if (activeCompanyId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
+      if (isRootMaquiagemTopTenant(activeCompanyId, currentCompanyRef.current) && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.SALES, JSON.stringify(sales));
       }
     } catch {
@@ -3477,9 +3724,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [sales, activeCompanyId]);
 
   useEffect(() => {
+    if (stateSyncedCompanyIdRef.current !== activeCompanyId) return;
     try {
       localStorage.setItem(getTenantKey('movements', activeCompanyId), JSON.stringify(movements));
-      if (activeCompanyId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
+      if (isRootMaquiagemTopTenant(activeCompanyId, currentCompanyRef.current) && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.MOVEMENTS, JSON.stringify(movements));
       }
     } catch {
@@ -3488,9 +3736,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [movements, activeCompanyId]);
 
   useEffect(() => {
+    if (stateSyncedCompanyIdRef.current !== activeCompanyId) return;
     try {
       localStorage.setItem(getTenantKey('customers', activeCompanyId), JSON.stringify(customers));
-      if (activeCompanyId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
+      if (isRootMaquiagemTopTenant(activeCompanyId, currentCompanyRef.current) && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.CUSTOMERS, JSON.stringify(customers));
       }
     } catch {
@@ -3499,9 +3748,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [customers, activeCompanyId]);
 
   useEffect(() => {
+    if (stateSyncedCompanyIdRef.current !== activeCompanyId) return;
     try {
       localStorage.setItem(getTenantKey('suppliers', activeCompanyId), JSON.stringify(suppliers));
-      if (activeCompanyId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
+      if (isRootMaquiagemTopTenant(activeCompanyId, currentCompanyRef.current) && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.SUPPLIERS, JSON.stringify(suppliers));
       }
     } catch {
@@ -3510,9 +3760,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [suppliers, activeCompanyId]);
 
   useEffect(() => {
+    if (stateSyncedCompanyIdRef.current !== activeCompanyId) return;
     try {
       localStorage.setItem(getTenantKey('shift', activeCompanyId), JSON.stringify(currentShift));
-      if (activeCompanyId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
+      if (isRootMaquiagemTopTenant(activeCompanyId, currentCompanyRef.current) && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.SHIFT, JSON.stringify(currentShift));
       }
     } catch {
@@ -3521,9 +3772,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [currentShift, activeCompanyId]);
 
   useEffect(() => {
+    if (stateSyncedCompanyIdRef.current !== activeCompanyId) return;
     try {
       localStorage.setItem(getTenantKey('payment_settings', activeCompanyId), JSON.stringify(paymentSettings));
-      if (activeCompanyId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
+      if (isRootMaquiagemTopTenant(activeCompanyId, currentCompanyRef.current) && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.PAYMENT_SETTINGS, JSON.stringify(paymentSettings));
       }
     } catch {
@@ -3534,6 +3786,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const updatePaymentSettings = (newSettings: Partial<PaymentSettings>) => {
     hasMerchantMutationRef.current = true;
     const liveActiveId = activeCompanyIdRef.current;
+    const isInspectingClient = Boolean(adminInspectedCompanyIdRef.current && adminInspectedCompanyIdRef.current === liveActiveId);
+    if (isInspectingClient) adminInspectedDirtyRef.current = true;
     const liveComp = currentCompanyRef.current;
     const livePs = paymentSettingsRef.current;
     const liveProds = productsRef.current;
@@ -3568,7 +3822,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const activeSel = nextSettings.sellers?.find(s => s.id === nextSettings.activeSellerId) || nextSettings.sellers?.[0] || activeSellerRef.current;
     if (activeSel) activeSellerRef.current = activeSel;
-    syncStoreToServer(syncedCompany, nextSettings, activeSel, liveProds, { setAsActive: true }).catch(() => {});
+    syncStoreToServer(syncedCompany, nextSettings, activeSel, liveProds, { setAsActive: !isInspectingClient }).catch(() => {});
     showToast('success', 'Configurações Salvas', 'Preferências salvas com sucesso.');
   };
 
@@ -3604,6 +3858,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Auto-sync company store to backend ONLY when merchant has unlocked/modified data AND payload actually changed
   useEffect(() => {
+    const isInspectingClient = Boolean(
+      adminInspectedCompanyIdRef.current && adminInspectedCompanyIdRef.current === currentCompany?.id
+    );
+    // CRITICAL: When Admin merely inspects/opens a searched store, NEVER auto-push back to server until an explicit edit happens
+    if (isInspectingClient && !adminInspectedDirtyRef.current) {
+      return;
+    }
     if (
       (hasMerchantMutationRef.current || isCompanyAreaUnlocked || isAdmin || isMasterAdmin) &&
       currentCompany &&
@@ -3623,7 +3884,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       let retryTimer: ReturnType<typeof setTimeout> | null = null;
       const attemptSync = async (retriesLeft: number) => {
         if (cancelled) return;
-        const ok = await syncStoreToServer(currentCompany, paymentSettings, activeSeller, products, { setAsActive: true }).catch(() => false);
+        const ok = await syncStoreToServer(currentCompany, paymentSettings, activeSeller, products, { setAsActive: !isInspectingClient }).catch(() => false);
         if (cancelled) return;
         if (ok) {
           lastSyncedSignatureRef.current = signature;
@@ -3645,6 +3906,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const target = sellers.find(s => s.id === id);
     if (target) {
       hasMerchantMutationRef.current = true;
+      const liveActiveId = activeCompanyIdRef.current;
+      const isInspectingClient = Boolean(adminInspectedCompanyIdRef.current && adminInspectedCompanyIdRef.current === liveActiveId);
+      if (isInspectingClient) adminInspectedDirtyRef.current = true;
       const nextSettings: PaymentSettings = {
         ...paymentSettings,
         activeSellerId: id,
@@ -3657,14 +3921,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
       setPaymentSettings(nextSettings);
       try {
-        localStorage.setItem(getTenantKey('payment_settings', activeCompanyId), JSON.stringify(nextSettings));
+        localStorage.setItem(getTenantKey('payment_settings', liveActiveId), JSON.stringify(nextSettings));
       } catch {}
-      syncStoreToServer(currentCompany, nextSettings, target, products, { setAsActive: true }).catch(() => {});
+      syncStoreToServer(currentCompany, nextSettings, target, products, { setAsActive: !isInspectingClient }).catch(() => {});
     }
   };
 
   const addSeller = (newSellerData: Omit<SellerProfile, 'id'>): SellerProfile => {
     hasMerchantMutationRef.current = true;
+    const liveActiveId = activeCompanyIdRef.current;
+    const isInspectingClient = Boolean(adminInspectedCompanyIdRef.current && adminInspectedCompanyIdRef.current === liveActiveId);
+    if (isInspectingClient) adminInspectedDirtyRef.current = true;
     const newId = 'vend_' + Date.now().toString(36);
     const newSeller: SellerProfile = {
       ...newSellerData,
@@ -3678,17 +3945,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
     setPaymentSettings(nextSettings);
     try {
-      localStorage.setItem(getTenantKey('payment_settings', activeCompanyId), JSON.stringify(nextSettings));
-      if (activeCompanyId === DEFAULT_COMPANY_ID) {
+      localStorage.setItem(getTenantKey('payment_settings', liveActiveId), JSON.stringify(nextSettings));
+      if (isRootMaquiagemTopTenant(liveActiveId, currentCompanyRef.current)) {
         localStorage.setItem(STORAGE_KEYS.PAYMENT_SETTINGS, JSON.stringify(nextSettings));
       }
     } catch {}
-    syncStoreToServer(currentCompany, nextSettings, activeSeller, products, { setAsActive: true }).catch(() => {});
+    syncStoreToServer(currentCompany, nextSettings, activeSeller, products, { setAsActive: !isInspectingClient }).catch(() => {});
     return newSeller;
   };
 
   const updateSeller = (id: string, data: Partial<SellerProfile>) => {
     hasMerchantMutationRef.current = true;
+    const liveActiveId = activeCompanyIdRef.current;
+    const isInspectingClient = Boolean(adminInspectedCompanyIdRef.current && adminInspectedCompanyIdRef.current === liveActiveId);
+    if (isInspectingClient) adminInspectedDirtyRef.current = true;
     const updatedSellers = sellers.map(s => {
       if (s.id === id) {
         return { ...s, ...data };
@@ -3710,13 +3980,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const nextSettings: PaymentSettings = { ...paymentSettings, ...patch };
     setPaymentSettings(nextSettings);
     try {
-      localStorage.setItem(getTenantKey('payment_settings', activeCompanyId), JSON.stringify(nextSettings));
-      if (activeCompanyId === DEFAULT_COMPANY_ID) {
+      localStorage.setItem(getTenantKey('payment_settings', liveActiveId), JSON.stringify(nextSettings));
+      if (isRootMaquiagemTopTenant(liveActiveId, currentCompanyRef.current)) {
         localStorage.setItem(STORAGE_KEYS.PAYMENT_SETTINGS, JSON.stringify(nextSettings));
       }
     } catch {}
     const nextActiveSel = updatedSellers.find(s => s.id === (nextSettings.activeSellerId || activeSellerId)) || updatedSellers[0];
-    syncStoreToServer(currentCompany, nextSettings, nextActiveSel, products, { setAsActive: true }).catch(() => {});
+    syncStoreToServer(currentCompany, nextSettings, nextActiveSel, products, { setAsActive: !isInspectingClient }).catch(() => {});
   };
 
   const deleteSeller = (id: string): boolean => {
@@ -3725,6 +3995,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return false;
     }
     hasMerchantMutationRef.current = true;
+    const liveActiveId = activeCompanyIdRef.current;
+    const isInspectingClient = Boolean(adminInspectedCompanyIdRef.current && adminInspectedCompanyIdRef.current === liveActiveId);
+    if (isInspectingClient) adminInspectedDirtyRef.current = true;
     const filtered = sellers.filter(s => s.id !== id);
     const newActiveId = activeSellerId === id ? filtered[0].id : activeSellerId;
     const newActiveSeller = filtered.find(s => s.id === newActiveId) || filtered[0];
@@ -3742,10 +4015,48 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
     setPaymentSettings(nextSettings);
     try {
-      localStorage.setItem(getTenantKey('payment_settings', activeCompanyId), JSON.stringify(nextSettings));
+      localStorage.setItem(getTenantKey('payment_settings', liveActiveId), JSON.stringify(nextSettings));
     } catch {}
-    syncStoreToServer(currentCompany, nextSettings, newActiveSeller, products, { setAsActive: true }).catch(() => {});
+    syncStoreToServer(currentCompany, nextSettings, newActiveSeller, products, { setAsActive: !isInspectingClient }).catch(() => {});
     return true;
+  };
+
+  // Helper: promote a non-admin device customized out of placeholder 'empresa_principal' to its own unique ID so tenants never collide
+  const promoteDefaultTenantIfNeeded = (prevId: string, newSlug: string, newPhone?: string): string => {
+    if (prevId !== DEFAULT_COMPANY_ID) return prevId;
+    const isAdminUser = isAdminRef.current || isMasterAdminRef.current;
+    const isRootSlug = newSlug === 'maquiagemtop';
+    const isRootPhone = Boolean(newPhone && phonesMatch(newPhone, '91993192405'));
+    if (isAdminUser || isRootSlug || isRootPhone || isPlaceholderCompanyName(newSlug)) {
+      return prevId;
+    }
+    const newUniqueId = `empresa_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+    const hasForeignOrSeedProducts = Boolean(
+      urlCatalogInfoRef.current.hasUrlProducts || isForeignSeedProductList(productsRef.current)
+    );
+    const promotedProducts = hasForeignOrSeedProducts ? [] : (productsRef.current || []);
+    if (hasForeignOrSeedProducts) {
+      urlCatalogInfoRef.current = { ...urlCatalogInfoRef.current, hasUrlProducts: false };
+      productsRef.current = [];
+      setProducts([]);
+    }
+    try {
+      localStorage.setItem(getTenantKey('products', newUniqueId), JSON.stringify(promotedProducts));
+      localStorage.setItem(getTenantKey('payment_settings', newUniqueId), JSON.stringify(paymentSettingsRef.current));
+      for (const s of ['company_password', 'company_has_custom_password']) {
+        const val = localStorage.getItem(getTenantKey(s, prevId));
+        if (val !== null) localStorage.setItem(getTenantKey(s, newUniqueId), val);
+      }
+      const nextOwned = Array.from(new Set([...ownedCompanyIdsRef.current.filter(id => id !== prevId), newUniqueId]));
+      ownedCompanyIdsRef.current = nextOwned;
+      setOwnedCompanyIds(nextOwned);
+      localStorage.setItem(STORAGE_OWNED_COMPANY_IDS_KEY, JSON.stringify(nextOwned));
+      localStorage.setItem(STORAGE_ACTIVE_COMPANY_KEY, newUniqueId);
+    } catch {}
+    stateSyncedCompanyIdRef.current = newUniqueId;
+    activeCompanyIdRef.current = newUniqueId;
+    setActiveCompanyId(newUniqueId);
+    return newUniqueId;
   };
 
   // Set Company Name directly (Replaces "appvendas" everywhere and syncs across AI Studio & Installed Apps)
@@ -3753,13 +4064,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const trimmed = newName.trim();
     if (!trimmed) return;
     hasMerchantMutationRef.current = true;
-    const liveActiveId = activeCompanyIdRef.current;
+    const prevActiveId = activeCompanyIdRef.current;
+    const isInspectingClient = Boolean(adminInspectedCompanyIdRef.current && adminInspectedCompanyIdRef.current === prevActiveId);
+    if (isInspectingClient) adminInspectedDirtyRef.current = true;
     const liveComp = currentCompanyRef.current;
     const livePs = paymentSettingsRef.current;
-    const liveProds = productsRef.current;
     const liveSeller = activeSellerRef.current;
     const newSlug = normalizeStoreSlug(trimmed) || trimmed.toLowerCase().replace(/\s+/g, '-');
-    const updatedCompany: CompanyAccount = { ...liveComp, name: trimmed, slug: newSlug };
+    const liveActiveId = isInspectingClient ? prevActiveId : promoteDefaultTenantIfNeeded(prevActiveId, newSlug, liveComp?.phone || livePs?.merchantWhatsapp);
+    const liveProds = productsRef.current;
+    const updatedCompany: CompanyAccount = { ...liveComp, id: liveActiveId, name: trimmed, slug: newSlug };
     const nextSettings: PaymentSettings = {
       ...livePs,
       merchantName: trimmed,
@@ -3768,7 +4082,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     currentCompanyRef.current = updatedCompany;
     paymentSettingsRef.current = nextSettings;
     setCompanies(prev => {
-      const next = prev.map(c => c.id === liveActiveId ? updatedCompany : c);
+      const next = prev.map(c => c.id === prevActiveId || c.id === liveActiveId ? updatedCompany : c);
       try {
         localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(next.filter(c => ownedCompanyIdsRef.current.includes(c.id))));
       } catch {}
@@ -3776,11 +4090,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     setPaymentSettings(nextSettings);
     try {
+      localStorage.setItem(getTenantKey('payment_settings', liveActiveId), JSON.stringify(nextSettings));
       localStorage.setItem('appvendas_last_visited_store_slug', newSlug);
       localStorage.setItem('appvendas_last_store_slug', newSlug);
       localStorage.setItem('appvendas_last_visited_store_name', trimmed);
     } catch {}
-    syncStoreToServer(updatedCompany, nextSettings, liveSeller, liveProds, { setAsActive: true, isRename: true }).catch(() => {});
+    syncStoreToServer(updatedCompany, nextSettings, liveSeller, liveProds, {
+      setAsActive: !isInspectingClient,
+      isRename: true,
+      onResolvedSlug: (resolvedSlug) => {
+        if (resolvedSlug && resolvedSlug !== currentCompanyRef.current.slug) {
+          currentCompanyRef.current = { ...currentCompanyRef.current, slug: resolvedSlug };
+          setCompanies(prev => prev.map(c => (c.id === liveActiveId ? { ...c, slug: resolvedSlug } : c)));
+          try {
+            localStorage.setItem('appvendas_last_visited_store_slug', resolvedSlug);
+            localStorage.setItem('appvendas_last_store_slug', resolvedSlug);
+          } catch {}
+        }
+      }
+    }).catch(() => {});
     if (typeof document !== 'undefined') {
       document.title = `${trimmed} - Gestão & Vendas`;
     }
@@ -3789,10 +4117,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateCurrentCompany = (data: Partial<CompanyAccount>) => {
     hasMerchantMutationRef.current = true;
-    const liveActiveId = activeCompanyIdRef.current;
-    const current = companies.find(c => c.id === liveActiveId) || currentCompanyRef.current;
+    const prevActiveId = activeCompanyIdRef.current;
+    const isInspectingClient = Boolean(adminInspectedCompanyIdRef.current && adminInspectedCompanyIdRef.current === prevActiveId);
+    if (isInspectingClient) adminInspectedDirtyRef.current = true;
+    const current = companies.find(c => c.id === prevActiveId) || currentCompanyRef.current;
     const livePs = paymentSettingsRef.current;
-    const liveProds = productsRef.current;
     const liveSeller = activeSellerRef.current;
     const checkName = data.ownerName !== undefined ? data.ownerName : current?.ownerName;
     const checkPhone = data.phone !== undefined ? data.phone : current?.phone;
@@ -3805,16 +4134,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const updatedSlug = cleanNameUpdate
       ? (normalizeStoreSlug(cleanNameUpdate) || cleanNameUpdate.toLowerCase().replace(/\s+/g, '-'))
       : current.slug;
+    const liveActiveId = isInspectingClient
+      ? prevActiveId
+      : promoteDefaultTenantIfNeeded(prevActiveId, updatedSlug || current.slug || '', cleanPhoneUpdate ?? current?.phone);
+    const liveProds = productsRef.current;
     const updatedCompObj: CompanyAccount = {
       ...current,
       ...data,
+      id: liveActiveId,
       ...(cleanNameUpdate ? { name: cleanNameUpdate, slug: updatedSlug } : {}),
       ...(cleanPhoneUpdate !== undefined ? { phone: cleanPhoneUpdate } : {})
     };
 
     currentCompanyRef.current = updatedCompObj;
     setCompanies(prev => {
-      const next = prev.map(c => (c.id === liveActiveId ? updatedCompObj : c));
+      const next = prev.map(c => (c.id === prevActiveId || c.id === liveActiveId ? updatedCompObj : c));
       try {
         localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(next.filter(c => ownedCompanyIdsRef.current.includes(c.id))));
       } catch {}
@@ -3847,15 +4181,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       paymentSettingsRef.current = nextSettings;
       setPaymentSettings(nextSettings);
+      try {
+        localStorage.setItem(getTenantKey('payment_settings', liveActiveId), JSON.stringify(nextSettings));
+      } catch {}
       if (cleanNameUpdate && typeof document !== 'undefined') {
         document.title = `${cleanNameUpdate} - Gestão & Vendas`;
       }
     }
 
-    syncStoreToServer(updatedCompObj, nextSettings, liveSeller, liveProds, { setAsActive: true, isRename: Boolean(cleanNameUpdate) }).catch(() => {});
+    syncStoreToServer(updatedCompObj, nextSettings, liveSeller, liveProds, {
+      setAsActive: !isInspectingClient,
+      isRename: Boolean(cleanNameUpdate),
+      onResolvedSlug: (resolvedSlug) => {
+        if (resolvedSlug && resolvedSlug !== currentCompanyRef.current.slug) {
+          currentCompanyRef.current = { ...currentCompanyRef.current, slug: resolvedSlug };
+          setCompanies(prev => prev.map(c => (c.id === liveActiveId ? { ...c, slug: resolvedSlug } : c)));
+          try {
+            localStorage.setItem('appvendas_last_visited_store_slug', resolvedSlug);
+            localStorage.setItem('appvendas_last_store_slug', resolvedSlug);
+          } catch {}
+        }
+      }
+    }).catch(() => {});
   };
 
   const startFreshNewStore = () => {
+    adminInspectedCompanyIdRef.current = null;
+    adminInspectedDirtyRef.current = false;
+    adminInspectedPhonesRef.current = [];
     const freshPlaceholder: CompanyAccount = {
       id: DEFAULT_COMPANY_ID,
       name: 'Minha Loja',
@@ -3877,6 +4230,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       sessionStorage.removeItem(STORAGE_UNLOCKED_TAB_KEY);
     } catch {}
 
+    stateSyncedCompanyIdRef.current = DEFAULT_COMPANY_ID;
     activeCompanyIdRef.current = DEFAULT_COMPANY_ID;
     currentCompanyRef.current = freshPlaceholder;
     paymentSettingsRef.current = DEFAULT_PAYMENT_SETTINGS;
@@ -3908,6 +4262,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ownerName?: string;
     logoEmoji?: string;
   }): CompanyAccount => {
+    adminInspectedCompanyIdRef.current = null;
+    adminInspectedDirtyRef.current = false;
+    adminInspectedPhonesRef.current = [];
     hasMerchantMutationRef.current = true;
     hasRegisteredCompanyRef.current = true;
     setHasRegisteredCompany(true);
@@ -3995,6 +4352,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       sessionStorage.setItem(STORAGE_UNLOCKED_TAB_KEY, 'quick-add-product');
     } catch {}
 
+    stateSyncedCompanyIdRef.current = newId;
     urlCatalogInfoRef.current = { hasUrlProducts: false, hasExplicitVersion: false, urlVersion: 0, urlSlug: '' };
     setCompanies(updatedCompanies);
     setActiveCompanyId(newId);
@@ -4084,6 +4442,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const createCompany = (companyData: { name: string; ownerName?: string; phone?: string; category?: string; logoEmoji?: string; password?: string; subscriptionOverride?: StoreSubscriptionSnapshot }): CompanyAccount => {
+    adminInspectedCompanyIdRef.current = null;
+    adminInspectedDirtyRef.current = false;
+    adminInspectedPhonesRef.current = [];
     hasMerchantMutationRef.current = true;
     hasRegisteredCompanyRef.current = true;
     setHasRegisteredCompany(true);
@@ -4167,6 +4528,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // ignore
     }
 
+    stateSyncedCompanyIdRef.current = newId;
     setCompanies(updatedCompanies);
     setActiveCompanyId(newId);
 
@@ -4253,11 +4615,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const switchCompany = (companyId: string) => {
+    adminInspectedCompanyIdRef.current = null;
+    adminInspectedDirtyRef.current = false;
+    adminInspectedPhonesRef.current = [];
     if (companyId === activeCompanyId) return;
     const target = companies.find(c => c.id === companyId);
     if (!target) return;
 
     hasMerchantMutationRef.current = true;
+    stateSyncedCompanyIdRef.current = companyId;
+    activeCompanyIdRef.current = companyId;
     setActiveCompanyId(companyId);
 
     // Load per-company password and lock restricted area unless Master Admin
@@ -4294,7 +4661,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     };
 
-    const loadedProds = loadTenant<Product[]>('products', []);
+    const rawLoadedProds = loadTenant<Product[]>('products', []);
+    const loadedProds = stripForeignSeedProducts(
+      Array.isArray(rawLoadedProds) ? rawLoadedProds : [],
+      targetNormSlug || target.name
+    );
+    if (Array.isArray(rawLoadedProds) && loadedProds.length !== rawLoadedProds.length) {
+      try {
+        localStorage.setItem(getTenantKey('products', companyId), JSON.stringify(loadedProds));
+      } catch {}
+    }
     const loadedSales = loadTenant<Sale[]>('sales', []);
     const loadedMoves = loadTenant<StockMovement[]>('movements', []);
     const loadedCusts = loadTenant<Customer[]>('customers', []);
@@ -4315,6 +4691,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const loadedSeller = loadedSettings?.sellers?.find(s => s.id === loadedSettings.activeSellerId) || loadedSettings?.sellers?.[0];
 
+    lastLocalMutationAtRef.current = 0;
+    productsRef.current = loadedProds;
     setProducts(loadedProds);
     setSales(loadedSales);
     setMovements(loadedMoves);
@@ -4339,14 +4717,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }) => {
     const comp = payload.company;
     const normSlug = normalizeStoreSlug(comp.slug || comp.name);
-    const compId = comp.id || `empresa_${normSlug || Date.now()}`;
+    const compId = comp.id || (normSlug ? (normSlug.startsWith('empresa_') ? normSlug : `empresa_${normSlug}`) : `empresa_${Date.now()}`);
     const fullComp: CompanyAccount = {
       ...comp,
       id: compId,
       slug: normSlug || comp.slug
     };
 
-    const incomingProds = Array.isArray(payload.products) ? payload.products : [];
+    const incomingProds = stripForeignSeedProducts(
+      Array.isArray(payload.products) ? payload.products : [],
+      normSlug || fullComp.name
+    );
+    lastLocalMutationAtRef.current = 0;
     const baseSeller: SellerProfile = payload.activeSeller || (
       Array.isArray(payload.paymentSettings?.sellers) && payload.paymentSettings!.sellers!.length > 0
         ? payload.paymentSettings!.sellers![0]
@@ -4368,9 +4750,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       activeSellerId: payload.paymentSettings?.activeSellerId || baseSeller.id
     };
 
-    hasMerchantMutationRef.current = true;
+    const inspectedPhones = Array.from(new Set(
+      collectCompanyPhones(fullComp, mergedSettings, baseSeller).map(e => e.phone).filter(Boolean)
+    ));
+    adminInspectedCompanyIdRef.current = compId;
+    adminInspectedDirtyRef.current = false;
+    adminInspectedPhonesRef.current = inspectedPhones;
+    // CRITICAL: Inspecting a store is non-destructive — never treat passive inspection as a merchant mutation
+    hasMerchantMutationRef.current = false;
     hasRegisteredCompanyRef.current = true;
     setHasRegisteredCompany(true);
+
+    // Clear stale /loja/:slug or /l/:code URL path so background 4s refresh never pulls a different store
+    if (typeof window !== 'undefined') {
+      const pNow = window.location.pathname || '/';
+      const sNow = window.location.search || '';
+      if (pNow.startsWith('/loja/') || pNow.startsWith('/l/') || sNow.includes('loja=') || sNow.includes('empresa=')) {
+        try {
+          window.history.replaceState({}, '', '/');
+        } catch {}
+      }
+    }
 
     activeCompanyIdRef.current = compId;
     currentCompanyRef.current = fullComp;
@@ -4386,13 +4786,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     lastSyncedSignatureRef.current = JSON.stringify({
       companyId: compId,
       companyName: fullComp.name,
+      companyPhone: fullComp.phone || '',
       paymentSettings: mergedSettings,
       activeSellerId: baseSeller.id,
       products: incomingProds
     });
 
     setCompanies(prev => {
-      const idx = prev.findIndex(c => c.id === compId || (normSlug && normalizeStoreSlug(c.slug || c.name) === normSlug));
+      const idx = prev.findIndex(
+        c => c.id === compId || (compId === DEFAULT_COMPANY_ID && normSlug && normalizeStoreSlug(c.slug || c.name) === normSlug)
+      );
       if (idx >= 0) {
         return prev.map((c, i) => (i === idx ? fullComp : c));
       }
@@ -4400,16 +4803,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     try {
-      localStorage.setItem(getTenantKey('products', compId), JSON.stringify(incomingProds));
-      localStorage.setItem(getTenantKey('payment_settings', compId), JSON.stringify(mergedSettings));
+      const canPersistInspectionTenant =
+        compId !== DEFAULT_COMPANY_ID || normSlug === 'maquiagemtop';
+      if (canPersistInspectionTenant) {
+        localStorage.setItem(getTenantKey('products', compId), JSON.stringify(incomingProds));
+        localStorage.setItem(getTenantKey('payment_settings', compId), JSON.stringify(mergedSettings));
+      }
       if (payload.subscriptionStatus) {
         localStorage.setItem(`appvendas_company_${compId}_subscription`, JSON.stringify(payload.subscriptionStatus));
       }
-      localStorage.setItem(STORAGE_ACTIVE_COMPANY_KEY, compId);
-      if (normSlug) {
-        localStorage.setItem('appvendas_last_visited_store_slug', normSlug);
-        localStorage.setItem('appvendas_last_store_slug', normSlug);
-        localStorage.setItem('appvendas_last_visited_store_name', fullComp.name);
+      if (ownedCompanyIdsRef.current.includes(compId)) {
+        localStorage.setItem(STORAGE_ACTIVE_COMPANY_KEY, compId);
       }
       sessionStorage.setItem('appvendas_company_unlocked', 'true');
     } catch {}
@@ -4423,6 +4827,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     };
 
+    stateSyncedCompanyIdRef.current = compId;
     setActiveCompanyId(compId);
     setProducts(incomingProds);
     setSales(loadTenantSlice<Sale[]>('sales', []));
@@ -4431,6 +4836,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSuppliers(loadTenantSlice<Supplier[]>('suppliers', []));
     setPaymentSettings(mergedSettings);
     setCart([]);
+    isCompanyAreaUnlockedRef.current = true;
     setIsCompanyAreaUnlocked(true);
     setIsAdmin(true);
 
@@ -4724,14 +5130,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return c;
     });
 
-    setProducts(updatedProducts);
+    lastLocalMutationAtRef.current = Date.now();
+    hasMerchantMutationRef.current = true;
+    const cleanUpdatedProducts = stripForeignSeedProducts(
+      updatedProducts,
+      currentCompanyRef.current?.slug || currentCompanyRef.current?.name
+    );
+    productsRef.current = cleanUpdatedProducts;
+    setProducts(cleanUpdatedProducts);
+    const liveActiveSaleId = activeCompanyIdRef.current;
+    const isInspectingSale = Boolean(adminInspectedCompanyIdRef.current && adminInspectedCompanyIdRef.current === liveActiveSaleId);
+    if (isInspectingSale) adminInspectedDirtyRef.current = true;
     try {
-      localStorage.setItem(getTenantKey('products', activeCompanyId), JSON.stringify(updatedProducts));
-      if (activeCompanyId === DEFAULT_COMPANY_ID) {
-        localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(updatedProducts));
+      localStorage.setItem(getTenantKey('products', liveActiveSaleId), JSON.stringify(cleanUpdatedProducts));
+      if (isRootMaquiagemTopTenant(liveActiveSaleId, currentCompanyRef.current)) {
+        localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(cleanUpdatedProducts));
       }
     } catch {}
-    syncStoreToServer(currentCompany, paymentSettings, activeSeller, updatedProducts).catch(() => {});
+    syncStoreToServer(currentCompanyRef.current, paymentSettingsRef.current, activeSellerRef.current, cleanUpdatedProducts, { setAsActive: !isInspectingSale }).catch(() => {});
     setMovements(prev => [...newMovements, ...prev]);
     setSales(prev => [newSale, ...prev]);
     setCurrentShift(updatedShift);
@@ -4797,14 +5213,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         currentShift.bleedings,
     };
 
-    setProducts(updatedProducts);
+    lastLocalMutationAtRef.current = Date.now();
+    hasMerchantMutationRef.current = true;
+    const cleanCancelProducts = stripForeignSeedProducts(
+      updatedProducts,
+      currentCompanyRef.current?.slug || currentCompanyRef.current?.name
+    );
+    productsRef.current = cleanCancelProducts;
+    setProducts(cleanCancelProducts);
+    const liveActiveCancelId = activeCompanyIdRef.current;
+    const isInspectingCancel = Boolean(adminInspectedCompanyIdRef.current && adminInspectedCompanyIdRef.current === liveActiveCancelId);
+    if (isInspectingCancel) adminInspectedDirtyRef.current = true;
     try {
-      localStorage.setItem(getTenantKey('products', activeCompanyId), JSON.stringify(updatedProducts));
-      if (activeCompanyId === DEFAULT_COMPANY_ID) {
-        localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(updatedProducts));
+      localStorage.setItem(getTenantKey('products', liveActiveCancelId), JSON.stringify(cleanCancelProducts));
+      if (isRootMaquiagemTopTenant(liveActiveCancelId, currentCompanyRef.current)) {
+        localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(cleanCancelProducts));
       }
     } catch {}
-    syncStoreToServer(currentCompany, paymentSettings, activeSeller, updatedProducts).catch(() => {});
+    syncStoreToServer(currentCompanyRef.current, paymentSettingsRef.current, activeSellerRef.current, cleanCancelProducts, { setAsActive: !isInspectingCancel }).catch(() => {});
     setMovements(prev => [...restoredMovements, ...prev]);
     setSales(prev => prev.map(s => s.id === saleId ? { ...s, status: 'CANCELADA', notes: `${s.notes || ''} | Cancelada: ${reason}` } : s));
     setCurrentShift(updatedShift);
@@ -4815,12 +5241,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Product Operations (Immediate real-time server & storage sync using live refs to avoid stale closures after registration)
   const addProduct = (productData: Omit<Product, 'id' | 'updatedAt'>) => {
+    lastLocalMutationAtRef.current = Date.now();
     hasMerchantMutationRef.current = true;
     const liveActiveId = activeCompanyIdRef.current;
+    const isInspectingClient = Boolean(adminInspectedCompanyIdRef.current && adminInspectedCompanyIdRef.current === liveActiveId);
+    if (isInspectingClient) adminInspectedDirtyRef.current = true;
     const liveComp = currentCompanyRef.current;
     const liveSettings = paymentSettingsRef.current;
     const liveSeller = activeSellerRef.current;
-    const liveProducts = productsRef.current;
+    const liveProducts = stripForeignSeedProducts(productsRef.current, liveComp?.slug || liveComp?.name);
 
     const newProduct: Product = {
       ...productData,
@@ -4833,11 +5262,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setProducts(nextProducts);
     try {
       localStorage.setItem(getTenantKey('products', liveActiveId), JSON.stringify(nextProducts));
-      if (liveActiveId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
+      if (isRootMaquiagemTopTenant(liveActiveId, liveComp) && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(nextProducts));
       }
     } catch {}
-    syncStoreToServer(liveComp, liveSettings, liveSeller, nextProducts, { setAsActive: true }).catch(() => {});
+    syncStoreToServer(liveComp, liveSettings, liveSeller, nextProducts, { setAsActive: !isInspectingClient }).catch(() => {});
 
     // Initial stock movement record if stock > 0
     if (newProduct.currentStock > 0) {
@@ -4863,33 +5292,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateProduct = (id: string, productData: Partial<Product>) => {
+    lastLocalMutationAtRef.current = Date.now();
     hasMerchantMutationRef.current = true;
     const liveActiveId = activeCompanyIdRef.current;
+    const isInspectingClient = Boolean(adminInspectedCompanyIdRef.current && adminInspectedCompanyIdRef.current === liveActiveId);
+    if (isInspectingClient) adminInspectedDirtyRef.current = true;
     const liveComp = currentCompanyRef.current;
     const liveSettings = paymentSettingsRef.current;
     const liveSeller = activeSellerRef.current;
-    const liveProducts = productsRef.current;
+    const liveProducts = stripForeignSeedProducts(productsRef.current, liveComp?.slug || liveComp?.name);
 
     const nextProducts = liveProducts.map(p => (p.id === id ? { ...p, ...productData, updatedAt: new Date().toISOString() } : p));
     productsRef.current = nextProducts;
     setProducts(nextProducts);
     try {
       localStorage.setItem(getTenantKey('products', liveActiveId), JSON.stringify(nextProducts));
-      if (liveActiveId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
+      if (isRootMaquiagemTopTenant(liveActiveId, liveComp) && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(nextProducts));
       }
     } catch {}
-    syncStoreToServer(liveComp, liveSettings, liveSeller, nextProducts, { setAsActive: true }).catch(() => {});
+    syncStoreToServer(liveComp, liveSettings, liveSeller, nextProducts, { setAsActive: !isInspectingClient }).catch(() => {});
     showToast('success', 'Produto Atualizado', 'As informações foram salvas e sincronizadas.');
   };
 
   const deleteProduct = (id: string) => {
-    const liveProducts = productsRef.current;
+    const liveComp = currentCompanyRef.current;
+    const liveProducts = stripForeignSeedProducts(productsRef.current, liveComp?.slug || liveComp?.name);
     const prod = liveProducts.find(p => p.id === id);
     if (!prod) return;
+    lastLocalMutationAtRef.current = Date.now();
     hasMerchantMutationRef.current = true;
     const liveActiveId = activeCompanyIdRef.current;
-    const liveComp = currentCompanyRef.current;
+    const isInspectingClient = Boolean(adminInspectedCompanyIdRef.current && adminInspectedCompanyIdRef.current === liveActiveId);
+    if (isInspectingClient) adminInspectedDirtyRef.current = true;
     const liveSettings = paymentSettingsRef.current;
     const liveSeller = activeSellerRef.current;
 
@@ -4902,11 +5337,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setCart(prev => prev.filter(item => item.product.id !== id));
     try {
       localStorage.setItem(getTenantKey('products', liveActiveId), JSON.stringify(nextProducts));
-      if (liveActiveId === DEFAULT_COMPANY_ID && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
+      if (isRootMaquiagemTopTenant(liveActiveId, liveComp) && ownedCompanyIdsRef.current.includes(DEFAULT_COMPANY_ID)) {
         localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(nextProducts));
       }
     } catch {}
-    syncStoreToServer(liveComp, liveSettings, liveSeller, nextProducts, { forceClear: nextProducts.length === 0, setAsActive: true }).catch(() => {});
+    syncStoreToServer(liveComp, liveSettings, liveSeller, nextProducts, { forceClear: nextProducts.length === 0, setAsActive: !isInspectingClient }).catch(() => {});
     showToast('info', 'Produto Removido', `O item "${prod.name}" foi excluído.`);
   };
 
@@ -4952,7 +5387,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       timestamp: new Date().toISOString(),
     };
 
-    const nextProducts = products.map(p =>
+    lastLocalMutationAtRef.current = Date.now();
+    const liveActiveId = activeCompanyIdRef.current;
+    const isInspectingClient = Boolean(adminInspectedCompanyIdRef.current && adminInspectedCompanyIdRef.current === liveActiveId);
+    if (isInspectingClient) adminInspectedDirtyRef.current = true;
+    hasMerchantMutationRef.current = true;
+    const cleanSourceProducts = stripForeignSeedProducts(
+      products,
+      currentCompanyRef.current?.slug || currentCompanyRef.current?.name
+    );
+    const nextProducts = cleanSourceProducts.map(p =>
       p.id === productId
         ? {
             ...p,
@@ -4962,14 +5406,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
         : p
     );
+    productsRef.current = nextProducts;
     setProducts(nextProducts);
     try {
-      localStorage.setItem(getTenantKey('products', activeCompanyId), JSON.stringify(nextProducts));
-      if (activeCompanyId === DEFAULT_COMPANY_ID) {
+      localStorage.setItem(getTenantKey('products', liveActiveId), JSON.stringify(nextProducts));
+      if (isRootMaquiagemTopTenant(liveActiveId, currentCompanyRef.current)) {
         localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(nextProducts));
       }
     } catch {}
-    syncStoreToServer(currentCompany, paymentSettings, activeSeller, nextProducts, { setAsActive: true }).catch(() => {});
+    syncStoreToServer(currentCompanyRef.current, paymentSettingsRef.current, activeSellerRef.current, nextProducts, { setAsActive: !isInspectingClient }).catch(() => {});
 
     setMovements(prev => [movement, ...prev]);
     showToast(
@@ -5003,15 +5448,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       timestamp: new Date().toISOString(),
     };
 
-    const nextProducts = products.map(p => (p.id === productId ? { ...p, currentStock: newStock, updatedAt: new Date().toISOString() } : p));
+    lastLocalMutationAtRef.current = Date.now();
+    const liveActiveId = activeCompanyIdRef.current;
+    const isInspectingClient = Boolean(adminInspectedCompanyIdRef.current && adminInspectedCompanyIdRef.current === liveActiveId);
+    if (isInspectingClient) adminInspectedDirtyRef.current = true;
+    hasMerchantMutationRef.current = true;
+    const cleanSourceProducts = stripForeignSeedProducts(
+      products,
+      currentCompanyRef.current?.slug || currentCompanyRef.current?.name
+    );
+    const nextProducts = cleanSourceProducts.map(p => (p.id === productId ? { ...p, currentStock: newStock, updatedAt: new Date().toISOString() } : p));
+    productsRef.current = nextProducts;
     setProducts(nextProducts);
     try {
-      localStorage.setItem(getTenantKey('products', activeCompanyId), JSON.stringify(nextProducts));
-      if (activeCompanyId === DEFAULT_COMPANY_ID) {
+      localStorage.setItem(getTenantKey('products', liveActiveId), JSON.stringify(nextProducts));
+      if (isRootMaquiagemTopTenant(liveActiveId, currentCompanyRef.current)) {
         localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(nextProducts));
       }
     } catch {}
-    syncStoreToServer(currentCompany, paymentSettings, activeSeller, nextProducts, { setAsActive: true }).catch(() => {});
+    syncStoreToServer(currentCompanyRef.current, paymentSettingsRef.current, activeSellerRef.current, nextProducts, { setAsActive: !isInspectingClient }).catch(() => {});
     setMovements(prev => [movement, ...prev]);
     showToast('success', 'Estoque Ajustado', `Estoque de "${prod.name}" alterado de ${previousStock} para ${newStock}.`);
     return true;
@@ -5029,16 +5484,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const liveProds = productsRef.current;
       const liveSettings = paymentSettingsRef.current;
       const liveSeller = activeSellerRef.current;
+      const isAdminInspecting = Boolean(
+        adminInspectedCompanyIdRef.current && adminInspectedCompanyIdRef.current === liveCompId
+      );
+      const inspectedPhone = isAdminInspecting
+        ? (adminInspectedPhonesRef.current[0] || liveComp?.phone || liveSettings?.merchantWhatsapp || '')
+        : '';
 
       const urlParams = typeof window !== 'undefined' ? new URLSearchParams((window.location.search || '').replace(/%26/gi, '&')) : null;
       const curParts = typeof window !== 'undefined' ? window.location.pathname.split('/').filter(Boolean) : [];
       const curPathLoja = curParts[0] === 'loja' && curParts[1] ? decodeURIComponent(curParts[1]) : '';
       const curPathShort = curParts[0] === 'l' && curParts[1] ? decodeURIComponent(curParts[1]) : '';
       const rawUrlLoja = urlParams?.get('loja') || urlParams?.get('empresa') || curPathLoja;
-      const urlLoja = isPlaceholderCompanyName(rawUrlLoja) ? '' : rawUrlLoja;
-      const urlZap = urlParams?.get('zap') || urlParams?.get('cel') || urlParams?.get('celular') || urlParams?.get('whatsapp') || '';
+      const urlLoja = isAdminInspecting ? '' : (isPlaceholderCompanyName(rawUrlLoja) ? '' : rawUrlLoja);
+      const urlZap = isAdminInspecting ? '' : (urlParams?.get('zap') || urlParams?.get('cel') || urlParams?.get('celular') || urlParams?.get('whatsapp') || '');
       const cleanUrlZap = urlZap.replace(/\D/g, '');
-      const isRootAppLaunch = !urlLoja && !curPathShort && cleanUrlZap.length < 8;
+      const isRootAppLaunch = isAdminInspecting || (!urlLoja && !curPathShort && cleanUrlZap.length < 8);
       const ownCompanySlug = hasRegisteredCompanyRef.current
         ? (normalizeStoreSlug(liveComp?.slug || liveComp?.name) || liveCompId || '')
         : '';
@@ -5048,33 +5509,69 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       const targetQuery = urlLoja ? normalizeStoreSlug(urlLoja) : '';
-      const compIdQuery = (liveCompId && liveCompId !== DEFAULT_COMPANY_ID && (isRootAppLaunch || ownedCompanyIdsRef.current.includes(liveCompId)))
+      const isRootPrincipal = isRootMaquiagemTopTenant(liveCompId, liveComp);
+      const compIdQuery = (liveCompId && (liveCompId !== DEFAULT_COMPANY_ID || isRootPrincipal) && (isRootAppLaunch || ownedCompanyIdsRef.current.includes(liveCompId) || isAdminInspecting))
         ? `&companyId=${encodeURIComponent(liveCompId)}`
         : '';
-      const endpoint = curPathShort
+      const phoneQuery = inspectedPhone ? `&phone=${encodeURIComponent(inspectedPhone)}` : '';
+      const endpoint = !isAdminInspecting && curPathShort
         ? `/api/short/${encodeURIComponent(curPathShort)}?t=${Date.now()}`
         : (targetQuery
-            ? `/api/stores/${encodeURIComponent(targetQuery)}?t=${Date.now()}${compIdQuery}`
+            ? `/api/stores/${encodeURIComponent(targetQuery)}?t=${Date.now()}${compIdQuery}${phoneQuery}`
             : (cleanUrlZap.length >= 8
                 ? `/api/stores/by-phone/${encodeURIComponent(cleanUrlZap)}?t=${Date.now()}`
-                : `/api/stores/${encodeURIComponent(ownCompanySlug)}?t=${Date.now()}${compIdQuery}`));
+                : `/api/stores/${encodeURIComponent(ownCompanySlug)}?t=${Date.now()}${compIdQuery}${phoneQuery}`));
       const res = await fetch(endpoint, { cache: 'no-store' }).catch(() => null);
       const resCt = res?.headers.get('content-type') || '';
       let data = res && res.ok && resCt.includes('application/json') ? await res.json().catch(() => null) : null;
 
-      if ((!data || data.isPlaceholder) && !curPathShort && cleanUrlZap.length < 8) {
+      if (isAdminInspecting && isFirebaseAdminRef.current) {
+        let fsCandidate: any = null;
+        if (liveCompId && liveCompId !== DEFAULT_COMPANY_ID) {
+          fsCandidate = await fetchFirestoreStoreById(liveCompId).catch(() => null);
+        }
+        if (!fsCandidate && inspectedPhone) {
+          const byPhoneFs = await fetchFirestoreStoresByPhone(inspectedPhone).catch(() => []);
+          const slugMatch = byPhoneFs.find(s => normalizeStoreSlug(s.slug || s.company?.name) === ownCompanySlug);
+          fsCandidate = slugMatch || byPhoneFs[0] || null;
+        }
+        if (fsCandidate) {
+          const expressTs = data && !data.isPlaceholder && data.updatedAt ? new Date(data.updatedAt).getTime() : 0;
+          const fsTs = fsCandidate.updatedAt ? new Date(fsCandidate.updatedAt).getTime() : 0;
+          if (!data || data.isPlaceholder || fsTs > expressTs) {
+            data = fsCandidate;
+          }
+        }
+      }
+
+      if ((!data || data.isPlaceholder) && (!curPathShort || isAdminInspecting) && cleanUrlZap.length < 8) {
         const fsSlug = targetQuery || ownCompanySlug;
         if (fsSlug) {
           const fsCatalog = await fetchPublicCatalogFromFirestore(fsSlug).catch(() => null);
           if (fsCatalog) {
-            data = fsCatalog;
+            const fsCompId = fsCatalog.company?.id;
+            const fsPhones: string[] = Array.isArray(fsCatalog.registeredPhones) ? fsCatalog.registeredPhones : [];
+            const refPhones = isAdminInspecting
+              ? adminInspectedPhonesRef.current
+              : (liveComp?.phone ? [liveComp.phone] : []);
+            const strictMismatch = Boolean(
+              ((isAdminInspecting || ownedCompanyIdsRef.current.includes(liveCompId)) &&
+              liveCompId &&
+              liveCompId !== DEFAULT_COMPANY_ID &&
+              fsCompId &&
+              fsCompId !== liveCompId) ||
+              (refPhones.length > 0 && fsPhones.length > 0 && !refPhones.some(rp => fsPhones.some(fp => phonesMatch(rp, fp))))
+            );
+            if (!strictMismatch) {
+              data = fsCatalog;
+            }
           }
         }
       }
 
       if (data) {
         if (data.isPlaceholder) {
-          if (liveProds && liveProds.length > 0 && liveComp && !isPlaceholderCompanyName(liveComp.name) && ownedCompanyIdsRef.current.includes(liveCompId) && (!urlLoja || normalizeStoreSlug(liveComp.slug || liveComp.name) === normalizeStoreSlug(urlLoja))) {
+          if (!isAdminInspecting && liveProds && liveProds.length > 0 && liveComp && !isPlaceholderCompanyName(liveComp.name) && ownedCompanyIdsRef.current.includes(liveCompId) && (!urlLoja || normalizeStoreSlug(liveComp.slug || liveComp.name) === normalizeStoreSlug(urlLoja))) {
             syncStoreToServer(liveComp, liveSettings, liveSeller, liveProds, { setAsActive: isRootAppLaunch }).catch(() => {});
           }
           return false;
@@ -5096,7 +5593,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           cleanSlug: data.cleanSlug,
           companyId: data.company?.id,
           previousSlugs: data.previousSlugs,
-          fromShortCode: Boolean(curPathShort),
+          fromShortCode: Boolean(!isAdminInspecting && curPathShort),
           fromPhone: cleanUrlZap.length >= 8
         });
       }

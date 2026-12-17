@@ -3,6 +3,7 @@ import { useApp, getTenantKey } from '../../context/AppContext';
 import { CompanyAccount, PaymentSettings, Product, SellerProfile } from '../../types';
 import { formatCurrency } from '../../utils/pixHelper';
 import {
+  areSameCompanyStoreRecords,
   buildStoreCleanUrl,
   buildStoreShareMessage,
   buildStoreShareUrl,
@@ -13,12 +14,15 @@ import {
   formatPhoneQuick,
   getPeerAIStudioOrigin,
   isStaticPublicHost,
+  isSyntheticStoreIdShared,
+  mergeStoreRecordsPreferRichProducts,
   normalizePhoneDigits,
   phoneContainsQuery,
   phonesMatch,
   shortenUrl,
   StorePaymentClassification,
   StoreSubscriptionSnapshot,
+  stripForeignSeedProducts,
   syncStoreToServer,
   toWhatsappDigits
 } from '../../utils/shareHelper';
@@ -52,6 +56,8 @@ import {
 } from 'lucide-react';
 import {
   fetchAllFirestoreStoresOnce,
+  fetchFirestoreStoreById,
+  fetchFirestoreStoresByPhone,
   fetchPublicCatalogFromFirestore
 } from '../../services/firestoreStores';
 
@@ -67,11 +73,12 @@ interface CatalogRecord {
   hasPassword?: boolean;
   subscriptionStatus?: StoreSubscriptionSnapshot | null;
   updatedAt: string | null;
-  source: 'local' | 'server' | 'merged';
+  source: 'local' | 'server' | 'cloud' | 'verified' | 'merged';
 }
 
 interface ServerVerificationResult {
   recordKey: string;
+  sourceRecordKey?: string;
   loading: boolean;
   error?: string;
   checkedAt?: string;
@@ -151,8 +158,10 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
 
   const [serverRecords, setServerRecords] = useState<CatalogRecord[]>([]);
   const [searchServerRecords, setSearchServerRecords] = useState<CatalogRecord[]>([]);
+  const [verifiedRecordsByKey, setVerifiedRecordsByKey] = useState<Record<string, CatalogRecord>>({});
   const [serverExtendedMatches, setServerExtendedMatches] = useState<any[]>([]);
   const [isLoadingCatalog, setIsLoadingCatalog] = useState(false);
+  const [catalogLoadedOnce, setCatalogLoadedOnce] = useState(false);
 
   // Dedicated Search Input (starts EMPTY — zero pre-listed companies or WhatsApp numbers)
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -161,6 +170,7 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
 
   // Selected company & editable phone override (empty until Admin searches & picks a company)
   const [selectedRecordKey, setSelectedRecordKey] = useState<string>('');
+  const [selectedRecordId, setSelectedRecordId] = useState<string>('');
   const [phoneInput, setPhoneInput] = useState<string>('');
 
   // Live Server Verification state for confirming real-time product updates even on unpaid/expired stores
@@ -176,6 +186,7 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
   const [shortUrl, setShortUrl] = useState<string>('');
   const [isGeneratingLink, setIsGeneratingLink] = useState<boolean>(false);
   const [isSyncingStore, setIsSyncingStore] = useState<boolean>(false);
+  const [loadingWorkspaceKey, setLoadingWorkspaceKey] = useState<string>('');
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [copiedMsg, setCopiedMsg] = useState<boolean>(false);
   const [showMessagePreview, setShowMessagePreview] = useState<boolean>(false);
@@ -183,11 +194,27 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncedLocalKeysRef = useRef<Set<string>>(new Set());
 
-  // 1. Build comprehensive local snapshot across React companies + appvendas_companies_list_v1 + ALL tenant_<id>_* / appvendas_company_<id>_* keys
+  const verifyProductsRef = useRef<((targetRec?: CatalogRecord | null) => Promise<CatalogRecord | null>) | null>(null);
+
+  // 1. Build local snapshot strictly from locally OWNED companies (never scrape residual inspected client caches)
   const localRecords = useMemo<CatalogRecord[]>(() => {
     const list: CatalogRecord[] = [];
     const seenLocalIds = new Set<string>();
-    const combinedCompanies: CompanyAccount[] = [...(companies || [])];
+    let ownedSet = new Set<string>();
+    try {
+      const rawOwned = localStorage.getItem('appvendas_owned_company_ids_v1');
+      const parsed = rawOwned ? JSON.parse(rawOwned) : [];
+      if (Array.isArray(parsed)) {
+        ownedSet = new Set(parsed.map((x: any) => String(x || '').trim()).filter(Boolean));
+      }
+    } catch {}
+
+    const combinedCompanies: CompanyAccount[] = [];
+    for (const c of companies || []) {
+      if (c?.id && (ownedSet.has(c.id) || (ownedSet.size === 0 && c.id === currentCompany?.id))) {
+        combinedCompanies.push(c);
+      }
+    }
 
     const readJsonLS = (k: string) => {
       try {
@@ -202,66 +229,25 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
       const parsed = readJsonLS(listKey);
       if (Array.isArray(parsed)) {
         for (const item of parsed) {
-          if (item?.id && !combinedCompanies.some((c) => c.id === item.id)) {
+          if (item?.id && ownedSet.has(item.id) && !combinedCompanies.some((c) => c.id === item.id)) {
             combinedCompanies.push(item);
           }
         }
       }
     }
 
-    // Discover ALL orphan/unlisted tenant IDs still persisted in localStorage across all key prefixes
-    try {
-      const discoveredIds = new Set<string>();
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (!k) continue;
-        const m =
-          k.match(/^tenant_(.+?)_(payment_settings|products|sales|customers|suppliers|movements|shift|company_password)$/) ||
-          k.match(/^appvendas_tenant_(.+?)_(payment_settings|products|sales|customers|suppliers)$/) ||
-          k.match(/^appvendas_company_(.+?)_(payment_settings|products|subscription|sales|customers)$/);
-        if (m && m[1]) {
-          discoveredIds.add(m[1]);
-        }
-      }
-      for (const tid of discoveredIds) {
-        if (combinedCompanies.some((c) => c.id === tid)) continue;
-        const inferredSettings: any =
-          readJsonLS(getTenantKey('payment_settings', tid)) ||
-          readJsonLS(`appvendas_tenant_${tid}_payment_settings`) ||
-          readJsonLS(`appvendas_company_${tid}_payment_settings`) ||
-          (tid === DEFAULT_COMPANY_ID ? readJsonLS('descart_clean_payment_settings_v1') : null);
-        const inferredProds: any =
-          readJsonLS(getTenantKey('products', tid)) ||
-          readJsonLS(`appvendas_tenant_${tid}_products`) ||
-          readJsonLS(`appvendas_company_${tid}_products`);
-        const inferredName = inferredSettings?.merchantName || tid.replace(/^empresa_/, '').replace(/_/g, ' ');
-        const inferredPhone =
-          inferredSettings?.merchantWhatsapp ||
-          (Array.isArray(inferredSettings?.sellers) ? inferredSettings.sellers.find((s: any) => s?.whatsapp)?.whatsapp : '') ||
-          '';
-        if ((inferredName && !isPlaceholderToken(inferredName)) || inferredPhone || (Array.isArray(inferredProds) && inferredProds.length > 0)) {
-          combinedCompanies.push({
-            id: tid,
-            name: inferredName || tid,
-            slug: sanitizeSlug(inferredName || tid),
-            ownerName: 'Lojista',
-            phone: inferredPhone,
-            category: 'Comércio em Geral',
-            logoEmoji: '🏪',
-            createdAt: new Date().toISOString()
-          });
-        }
-      }
-    } catch {}
-
-    if (currentCompany?.id && !combinedCompanies.some((c) => c.id === currentCompany.id)) {
+    if (currentCompany?.id && ownedSet.has(currentCompany.id) && !combinedCompanies.some((c) => c.id === currentCompany.id)) {
       combinedCompanies.unshift(currentCompany);
     }
 
     for (const comp of combinedCompanies) {
       if (!comp || !comp.id || seenLocalIds.has(comp.id)) continue;
       seenLocalIds.add(comp.id);
-      const isCurrent = comp.id === currentCompany?.id;
+      const compSlugNorm = sanitizeSlug(comp.slug || comp.name);
+      const isRootMaquiagemTop = comp.id === DEFAULT_COMPANY_ID && compSlugNorm === 'maquiagemtop';
+      const isCurrent =
+        comp.id === currentCompany?.id &&
+        (comp.id !== DEFAULT_COMPANY_ID || sanitizeSlug(currentCompany.slug || currentCompany.name) === compSlugNorm);
 
       let compProducts: Product[] = [];
       let compSettings: PaymentSettings = {} as PaymentSettings;
@@ -274,7 +260,7 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
           readJsonLS(getTenantKey('products', comp.id)),
           readJsonLS(`appvendas_tenant_${comp.id}_products`),
           readJsonLS(`appvendas_company_${comp.id}_products`),
-          ...(comp.id === DEFAULT_COMPANY_ID ? [readJsonLS('descart_clean_products_v1')] : [])
+          ...(isRootMaquiagemTop ? [readJsonLS('descart_clean_products_v1')] : [])
         ];
         compProducts = pCandidates.find((p) => Array.isArray(p) && p.length > 0) || pCandidates.find((p) => Array.isArray(p)) || [];
 
@@ -282,7 +268,7 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
           readJsonLS(getTenantKey('payment_settings', comp.id)),
           readJsonLS(`appvendas_tenant_${comp.id}_payment_settings`),
           readJsonLS(`appvendas_company_${comp.id}_payment_settings`),
-          ...(comp.id === DEFAULT_COMPANY_ID ? [readJsonLS('descart_clean_payment_settings_v1')] : [])
+          ...(isRootMaquiagemTop ? [readJsonLS('descart_clean_payment_settings_v1')] : [])
         ];
         compSettings = sCandidates.find((s) => s && typeof s === 'object' && Object.keys(s).length > 0) || ({} as PaymentSettings);
       }
@@ -321,6 +307,11 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
         };
       }
 
+      const cleanCompProducts = stripForeignSeedProducts(
+        Array.isArray(compProducts) ? compProducts : [],
+        slug
+      );
+
       list.push({
         recordKey: makeRecordKey(comp.id, slug),
         id: comp.id,
@@ -328,7 +319,7 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
         company: { ...comp, slug },
         paymentSettings: compSettings || ({} as PaymentSettings),
         activeSeller: seller,
-        products: Array.isArray(compProducts) ? compProducts : [],
+        products: cleanCompProducts,
         registeredPhones,
         subscriptionStatus: localSubStatus,
         updatedAt: latestProdTime > 0 ? new Date(latestProdTime).toISOString() : comp.createdAt || null,
@@ -342,7 +333,8 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
   const mapServerStoreToRecord = useCallback((s: any): CatalogRecord => {
     const compName = s.company?.name || s.storeName || s.slug || 'Loja';
     const slug = sanitizeSlug(s.slug || compName);
-    const id = s.company?.id || `empresa_${slug}`;
+    const id = s.company?.id || (slug.startsWith('empresa_') ? slug : `empresa_${slug}`);
+    const cleanServerProducts = stripForeignSeedProducts(Array.isArray(s.products) ? s.products : [], slug);
     return {
       recordKey: makeRecordKey(id, slug),
       id,
@@ -359,7 +351,7 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
       },
       paymentSettings: s.paymentSettings || ({} as PaymentSettings),
       activeSeller: s.activeSeller || null,
-      products: Array.isArray(s.products) ? s.products : [],
+      products: cleanServerProducts,
       registeredPhones: Array.isArray(s.registeredPhones) ? s.registeredPhones : [],
       hasPassword: Boolean(s.hasPassword),
       subscriptionStatus: s.subscriptionStatus || null,
@@ -408,6 +400,7 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
       // keep local data if offline
     } finally {
       setIsLoadingCatalog(false);
+      setCatalogLoadedOnce(true);
     }
   }, [mapServerStoreToRecord]);
 
@@ -415,10 +408,34 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
     refreshServerCatalog();
   }, [refreshServerCatalog]);
 
-  // Proactively sync any locally-stored non-placeholder companies to the server so search finds every tenant on this device
+  // Proactively sync ONLY locally-owned non-placeholder companies to server ONLY when they hold real data
+  // and never push cached inspected client records back to server
   useEffect(() => {
+    if (!catalogLoadedOnce) return;
+    let ownedSet = new Set<string>();
+    try {
+      const rawOwned = localStorage.getItem('appvendas_owned_company_ids_v1');
+      const parsed = rawOwned ? JSON.parse(rawOwned) : [];
+      if (Array.isArray(parsed)) {
+        ownedSet = new Set(parsed.map((x: any) => String(x || '').trim()).filter(Boolean));
+      }
+    } catch {}
+    if (ownedSet.size === 0) return;
+
+    const remoteHasRichProductsFor = (rec: CatalogRecord) =>
+      [...serverRecords, ...(cloudStores || [])].some(
+        (rs: any) =>
+          areSameCompanyStoreRecords(rs, rec) &&
+          Array.isArray(rs.products) &&
+          rs.products.length > 0
+      );
+
     const unsynced = localRecords.filter(
-      (rec) => !isEmptyPlaceholderRecord(rec) && !syncedLocalKeysRef.current.has(rec.recordKey)
+      (rec) =>
+        ownedSet.has(rec.id) &&
+        !isEmptyPlaceholderRecord(rec) &&
+        !syncedLocalKeysRef.current.has(rec.recordKey) &&
+        !(rec.products.length === 0 && remoteHasRichProductsFor(rec))
     );
     if (unsynced.length === 0) return;
 
@@ -449,94 +466,54 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
     return () => {
       cancelled = true;
     };
-  }, [localRecords, refreshServerCatalog]);
+  }, [catalogLoadedOnce, localRecords, serverRecords, cloudStores, refreshServerCatalog]);
 
-  // 3. Merge server + cloud (Firestore) + local records safely
+  // 3. Merge verified + cloud (Firestore) + server + owned local records with strict per-company product fidelity
   const catalogRecords = useMemo<CatalogRecord[]>(() => {
-    const map = new Map<string, CatalogRecord>();
-
     const mappedCloud: CatalogRecord[] = (cloudStores || []).map((cs) => ({
       recordKey: makeRecordKey(cs.company?.id || cs.slug, cs.slug),
-      id: cs.company?.id || `empresa_${cs.slug}`,
+      id: cs.company?.id || (cs.slug.startsWith('empresa_') ? cs.slug : `empresa_${cs.slug}`),
       slug: cs.slug,
       company: cs.company,
       paymentSettings: (cs.paymentSettings || {}) as PaymentSettings,
       activeSeller: cs.activeSeller || null,
-      products: Array.isArray(cs.products) ? cs.products : [],
+      products: stripForeignSeedProducts(Array.isArray(cs.products) ? cs.products : [], cs.slug),
       registeredPhones: Array.isArray(cs.registeredPhones) ? cs.registeredPhones : [],
       hasPassword: Boolean(cs.hasPassword),
       subscriptionStatus: cs.subscriptionStatus || null,
       updatedAt: cs.updatedAt || null,
-      source: 'server'
+      source: 'cloud'
     }));
 
-    const allServer = [...mappedCloud, ...serverRecords, ...searchServerRecords];
-    for (const srv of allServer) {
-      if (isEmptyPlaceholderRecord(srv)) continue;
-      const existing = map.get(srv.recordKey);
-      if (!existing) {
-        map.set(srv.recordKey, srv);
-      } else {
-        const mergedPhones = Array.from(new Set([...existing.registeredPhones, ...srv.registeredPhones]));
-        const srvTime = srv.updatedAt ? new Date(srv.updatedAt).getTime() : 0;
-        const exTime = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
-        const takeSrv = srvTime > exTime || (srvTime === exTime && srv.products.length >= existing.products.length);
-        map.set(srv.recordKey, {
-          ...(takeSrv ? srv : existing),
-          registeredPhones: mergedPhones
-        });
-      }
-    }
+    const verifiedList: CatalogRecord[] = Object.values(verifiedRecordsByKey).map((v) => ({
+      ...v,
+      source: 'verified'
+    }));
+    const candidates = [
+      ...verifiedList,
+      ...mappedCloud,
+      ...searchServerRecords,
+      ...serverRecords,
+      ...localRecords
+    ].filter((r) => !isEmptyPlaceholderRecord(r));
 
-    for (const loc of localRecords) {
-      if (isEmptyPlaceholderRecord(loc)) continue;
-      const exactMatch =
-        map.get(loc.recordKey) ||
-        Array.from(map.values()).find(
-          (r) =>
-            (!isPlaceholderToken(loc.slug) && r.slug === loc.slug) ||
-            (r.id === loc.id && (!isPlaceholderToken(loc.company.name) || r.slug === loc.slug))
-        );
+    const mergedList = mergeStoreRecordsPreferRichProducts<CatalogRecord>(candidates).map((rec) => {
+      const cleanId = rec.company?.id || rec.id || DEFAULT_COMPANY_ID;
+      const cleanSlug = sanitizeSlug(rec.slug || rec.company?.slug || rec.company?.name || 'loja');
+      return {
+        ...rec,
+        id: cleanId,
+        slug: cleanSlug,
+        recordKey: makeRecordKey(cleanId, cleanSlug)
+      };
+    });
 
-      if (!exactMatch) {
-        map.set(loc.recordKey, loc);
-      } else {
-        const mergedPhones = Array.from(new Set([...exactMatch.registeredPhones, ...loc.registeredPhones]));
-        const isCurrentActiveNonPlaceholder =
-          loc.id === currentCompany?.id &&
-          !isPlaceholderToken(loc.company.name) &&
-          loc.slug === exactMatch.slug;
-        const srvTime = exactMatch.updatedAt ? new Date(exactMatch.updatedAt).getTime() : 0;
-        const locTime = loc.updatedAt ? new Date(loc.updatedAt).getTime() : 0;
-
-        const useLocalProducts =
-          isCurrentActiveNonPlaceholder
-            ? loc.products.length > 0 || exactMatch.products.length === 0
-            : loc.products.length > 0 && (exactMatch.products.length === 0 || locTime > srvTime);
-
-        map.set(exactMatch.recordKey, {
-          ...exactMatch,
-          company: isPlaceholderToken(exactMatch.company.name) ? loc.company : exactMatch.company,
-          paymentSettings:
-            Object.keys(exactMatch.paymentSettings || {}).length > 0
-              ? exactMatch.paymentSettings
-              : loc.paymentSettings,
-          activeSeller: exactMatch.activeSeller || loc.activeSeller,
-          registeredPhones: mergedPhones,
-          products: useLocalProducts ? loc.products : exactMatch.products,
-          subscriptionStatus: exactMatch.subscriptionStatus || loc.subscriptionStatus || null,
-          updatedAt: locTime > srvTime ? loc.updatedAt : exactMatch.updatedAt,
-          source: 'merged'
-        });
-      }
-    }
-
-    return Array.from(map.values()).sort((a, b) => {
+    return mergedList.sort((a, b) => {
       const tDiff = new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime();
       if (tDiff !== 0) return tDiff;
       return b.products.length - a.products.length;
     });
-  }, [localRecords, cloudStores, serverRecords, searchServerRecords, currentCompany?.id]);
+  }, [localRecords, cloudStores, serverRecords, searchServerRecords, verifiedRecordsByKey]);
 
   // Payment/trial classification map for every known store
   const classificationByKey = useMemo(() => {
@@ -627,12 +604,14 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
         if (selectFirstIfFound && fetched.length === 1) {
           const first = fetched[0];
           setSelectedRecordKey(first.recordKey);
+          setSelectedRecordId(first.id);
           const matchPh =
             (digits.length >= 3 && first.registeredPhones.find((p) => phoneContainsQuery(p, digits))) ||
             first.registeredPhones[0] ||
             first.company.phone ||
             '';
           setPhoneInput(matchPh ? formatPhoneQuick(matchPh) || matchPh : '');
+          void verifyProductsRef.current?.(first);
         }
       } catch {
         // ignore offline errors; local results still work
@@ -643,6 +622,270 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
     [mapServerStoreToRecord]
   );
 
+  // Live Cloud & Server Product Update Verification for the selected store (works for unpaid, expired, and paid stores alike)
+  const verifyProductsOnServer = useCallback(
+    async (targetRec?: CatalogRecord | null): Promise<CatalogRecord | null> => {
+      const rec = targetRec || null;
+      if (!rec) return null;
+
+      setServerVerify({
+        recordKey: rec.recordKey,
+        loading: true,
+        serverProducts: []
+      });
+
+      try {
+        let cloudData: any = null;
+        let serverData: any = null;
+        const recIsSynthetic = isSyntheticStoreIdShared(rec.id, rec.slug);
+        const recPhones = Array.from(
+          new Set(
+            [
+              ...(Array.isArray(rec.registeredPhones) ? rec.registeredPhones : []),
+              rec.company?.phone || '',
+              rec.paymentSettings?.merchantWhatsapp || '',
+              rec.activeSeller?.whatsapp || ''
+            ]
+              .map((p) => normalizePhoneDigits(p))
+              .filter((d) => d.length >= 8)
+          )
+        );
+        const primaryPhoneDigits = recPhones[0] || '';
+
+        const isExactCompanyMatch = (cand: any): boolean => {
+          if (!cand || cand.isPlaceholder) return false;
+          const candPhones = Array.from(
+            new Set(
+              [
+                ...(Array.isArray(cand.registeredPhones) ? cand.registeredPhones : []),
+                cand.company?.phone || '',
+                cand.paymentSettings?.merchantWhatsapp || '',
+                cand.activeSeller?.whatsapp || ''
+              ]
+                .map((p) => normalizePhoneDigits(p))
+                .filter((d) => d.length >= 8)
+            )
+          );
+          const hasPhoneOverlap =
+            recPhones.length > 0 &&
+            candPhones.length > 0 &&
+            recPhones.some((rp) => candPhones.some((cp) => phonesMatch(rp, cp)));
+
+          // Hard tenant isolation by registered phone number: distinct phones NEVER match each other
+          if (recPhones.length > 0 && candPhones.length > 0 && !hasPhoneOverlap) {
+            return false;
+          }
+
+          return areSameCompanyStoreRecords(rec, {
+            id: cand.company?.id || cand.companyId || '',
+            slug: cand.slug || cand.company?.slug || cand.company?.name || '',
+            company: cand.company,
+            paymentSettings: cand.paymentSettings,
+            activeSeller: cand.activeSeller,
+            registeredPhones: candPhones
+          });
+        };
+
+        // 1. Check cloud Firestore when Admin is authenticated (collect BOTH byId and byPhone candidates so newer device docs aren't shadowed)
+        if (isFirebaseAdmin) {
+          const cloudCandidates: any[] = [];
+          if (rec.id && !recIsSynthetic) {
+            const byId = await fetchFirestoreStoreById(rec.id).catch(() => null);
+            if (byId && isExactCompanyMatch(byId)) {
+              cloudCandidates.push({ ...byId, source: 'cloud' });
+            }
+          }
+          if (primaryPhoneDigits) {
+            const byPhoneList = await fetchFirestoreStoresByPhone(primaryPhoneDigits).catch(() => []);
+            for (const cs of byPhoneList) {
+              if (cs && isExactCompanyMatch(cs)) {
+                cloudCandidates.push({ ...cs, source: 'cloud' });
+              }
+            }
+          }
+          if (cloudCandidates.length === 0) {
+            const allCloud = await fetchAllFirestoreStoresOnce().catch(() => []);
+            for (const cs of allCloud) {
+              if (cs && isExactCompanyMatch(cs)) {
+                cloudCandidates.push({ ...cs, source: 'cloud' });
+              }
+            }
+          }
+          if (cloudCandidates.length > 0) {
+            const mergedCloud = mergeStoreRecordsPreferRichProducts<any>(cloudCandidates);
+            cloudData = mergedCloud[0] || cloudCandidates[0];
+          }
+        }
+
+        // 2. Also query Express backend if reachable (strictly matching companyId & phone)
+        if (!isStaticPublicHost()) {
+          const queryParts = [`companyId=${encodeURIComponent(rec.id)}`, `t=${Date.now()}`];
+          if (primaryPhoneDigits) {
+            queryParts.push(`phone=${encodeURIComponent(primaryPhoneDigits)}`);
+          }
+          const res = await fetch(
+            `/api/stores/${encodeURIComponent(rec.slug)}?${queryParts.join('&')}`,
+            { cache: 'no-store' }
+          ).catch(() => null);
+          const ct = res?.headers.get('content-type') || '';
+          if (res && res.ok && ct.includes('application/json')) {
+            const apiJson = await res.json().catch(() => null);
+            if (apiJson && !apiJson.isPlaceholder && isExactCompanyMatch(apiJson)) {
+              serverData = apiJson;
+            }
+          }
+
+          if ((!serverData || serverData.isPlaceholder) && primaryPhoneDigits) {
+            const phoneRes = await fetch(
+              `/api/stores/by-phone/${encodeURIComponent(primaryPhoneDigits)}?t=${Date.now()}`,
+              { cache: 'no-store' }
+            ).catch(() => null);
+            const pct = phoneRes?.headers.get('content-type') || '';
+            if (phoneRes && phoneRes.ok && pct.includes('application/json')) {
+              const pJson = await phoneRes.json().catch(() => null);
+              if (pJson) {
+                const candidates = Array.isArray(pJson.matchingStores) ? pJson.matchingStores : [pJson];
+                const exactPhoneStore = candidates.find((c: any) => !c?.isPlaceholder && isExactCompanyMatch(c));
+                if (exactPhoneStore) {
+                  serverData = exactPhoneStore;
+                }
+              }
+            }
+          }
+        }
+
+        // 3. PublicCatalog fallback if still missing (strictly verified against rec.id + phone)
+        if ((!cloudData || cloudData.isPlaceholder) && (!serverData || serverData.isPlaceholder)) {
+          const pubFallback = await fetchPublicCatalogFromFirestore(rec.slug).catch(() => null);
+          if (pubFallback && isExactCompanyMatch(pubFallback)) {
+            cloudData = pubFallback;
+          }
+        }
+
+        // Choose exact fresher authoritative response without resurrecting old products over a newer 0-product state
+        let data: any = null;
+        const cloudProds = stripForeignSeedProducts(
+          Array.isArray(cloudData?.products) ? cloudData.products : [],
+          cloudData?.slug || rec.slug
+        );
+        const srvOnlyProds = stripForeignSeedProducts(
+          Array.isArray(serverData?.products) ? serverData.products : [],
+          serverData?.slug || rec.slug
+        );
+        if (cloudData && !cloudData.isPlaceholder && serverData && !serverData.isPlaceholder) {
+          const cloudMs = cloudData.updatedAt ? new Date(cloudData.updatedAt).getTime() : 0;
+          const apiMs = serverData.updatedAt ? new Date(serverData.updatedAt).getTime() : 0;
+          const base = apiMs > cloudMs ? serverData : cloudData;
+          let bestProducts: Product[];
+          if (apiMs > cloudMs) {
+            bestProducts = srvOnlyProds;
+          } else if (cloudMs > apiMs) {
+            bestProducts = cloudProds;
+          } else {
+            bestProducts = cloudProds.length > 0 ? cloudProds : srvOnlyProds;
+          }
+          data = { ...base, products: bestProducts };
+        } else {
+          data = (cloudData && !cloudData.isPlaceholder ? cloudData : null) ||
+                 (serverData && !serverData.isPlaceholder ? serverData : null) ||
+                 serverData ||
+                 cloudData;
+        }
+
+        if (!data) {
+          throw new Error(
+            !isFirebaseAdmin
+              ? 'Conecte a Nuvem Google acima para consultar os dados atualizados de qualquer celular.'
+              : 'Ainda não foi possível localizar os dados sincronizados na nuvem.'
+          );
+        }
+
+        const srvProducts: Product[] = stripForeignSeedProducts(
+          Array.isArray(data?.products) ? data.products : [],
+          data?.slug || rec.slug
+        );
+        const diffs: string[] = [];
+
+        if (data?.isPlaceholder) {
+          diffs.push('Loja ainda não enviada à nuvem ou aguardando primeira sincronização.');
+        } else {
+          if (srvProducts.length !== rec.products.length) {
+            diffs.push(`Quantidade diferente: Painel tem ${rec.products.length} e Nuvem/Servidor tem ${srvProducts.length}.`);
+          }
+          for (const localProd of rec.products) {
+            const srvMatch = srvProducts.find(
+              (sp) => sp.id === localProd.id || sp.name.trim().toLowerCase() === localProd.name.trim().toLowerCase()
+            );
+            if (!srvMatch) {
+              diffs.push(`Produto "${localProd.name}" ainda não encontrado na nuvem.`);
+            } else {
+              if (Number(srvMatch.salePrice) !== Number(localProd.salePrice)) {
+                diffs.push(
+                  `"${localProd.name}": preço local ${formatCurrency(localProd.salePrice)} ≠ nuvem ${formatCurrency(srvMatch.salePrice)}.`
+                );
+              }
+              if (Number(srvMatch.currentStock) !== Number(localProd.currentStock)) {
+                diffs.push(
+                  `"${localProd.name}": estoque local ${localProd.currentStock} ≠ nuvem ${srvMatch.currentStock}.`
+                );
+              }
+            }
+          }
+        }
+
+        const resolvedKey = makeRecordKey(data?.company?.id || rec.id, data?.slug || rec.slug);
+        let verifiedMapped: CatalogRecord | null = null;
+        if (!data?.isPlaceholder) {
+          verifiedMapped = {
+            ...mapServerStoreToRecord({
+              ...data,
+              slug: data.slug || rec.slug,
+              company: {
+                ...rec.company,
+                ...(data.company || {}),
+                id: data.company?.id || rec.id,
+                slug: data.slug || rec.slug
+              },
+              products: srvProducts
+            }),
+            source: 'verified'
+          };
+          setVerifiedRecordsByKey((prev) => ({
+            ...prev,
+            [rec.recordKey]: verifiedMapped!,
+            [verifiedMapped!.recordKey]: verifiedMapped!
+          }));
+        }
+
+        setServerVerify({
+          recordKey: resolvedKey || rec.recordKey,
+          sourceRecordKey: rec.recordKey,
+          loading: false,
+          checkedAt: new Date().toLocaleTimeString('pt-BR'),
+          serverUpdatedAt: data?.updatedAt || null,
+          serverProducts: srvProducts,
+          serverSubscriptionStatus: data?.subscriptionStatus || null,
+          isSyncedMatch: diffs.length === 0 && !data?.isPlaceholder,
+          diffs
+        });
+
+        await refreshServerCatalog();
+        return verifiedMapped;
+      } catch (err: any) {
+        setServerVerify({
+          recordKey: rec.recordKey,
+          sourceRecordKey: rec.recordKey,
+          loading: false,
+          serverProducts: [],
+          error: err?.message || 'Falha ao consultar nuvem/servidor'
+        });
+        return null;
+      }
+    },
+    [refreshServerCatalog, isFirebaseAdmin, mapServerStoreToRecord]
+  );
+  verifyProductsRef.current = verifyProductsOnServer;
+
   const handleClearSearch = useCallback(() => {
     if (searchTimerRef.current) {
       clearTimeout(searchTimerRef.current);
@@ -652,6 +895,7 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
     setSearchServerRecords([]);
     setServerExtendedMatches([]);
     setSelectedRecordKey('');
+    setSelectedRecordId('');
     setPhoneInput('');
     setServerVerify(null);
     setShowQuickCreate(false);
@@ -699,10 +943,12 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
         only.registeredPhones.find((rp) => phoneContainsQuery(rp, clean)) ||
         only.registeredPhones[0] ||
         only.company.phone;
-      handleSelectCompany(only.recordKey, matchPh);
-      verifyProductsOnServer(only);
+      setSelectedRecordKey(only.recordKey);
+      setSelectedRecordId(only.id);
+      setPhoneInput(matchPh ? formatPhoneQuick(matchPh) || matchPh : '');
+      void verifyProductsOnServer(only);
     }
-    runServerSearch(clean, true);
+    void runServerSearch(clean, true);
   };
 
   useEffect(() => {
@@ -805,19 +1051,26 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
 
   // Active target company record (ONLY populated after Admin searches & selects a company)
   const selectedRecord = useMemo<CatalogRecord | null>(() => {
-    if (!selectedRecordKey) return null;
-    return catalogRecords.find((r) => r.recordKey === selectedRecordKey) || null;
-  }, [catalogRecords, selectedRecordKey]);
+    if (!selectedRecordKey && !selectedRecordId) return null;
+    return (
+      catalogRecords.find((r) => r.recordKey === selectedRecordKey) ||
+      (selectedRecordId && selectedRecordId !== DEFAULT_COMPANY_ID
+        ? catalogRecords.find((r) => r.id === selectedRecordId)
+        : null) ||
+      null
+    );
+  }, [catalogRecords, selectedRecordKey, selectedRecordId]);
 
   const selectedClassification = useMemo<StorePaymentClassification | null>(() => {
     if (!selectedRecord) return null;
     return getRecordClassification(selectedRecord);
   }, [selectedRecord, getRecordClassification]);
 
-  // Handler for selecting a searched company
+  // Handler for selecting a searched company (automatically triggers exact cloud/server product verification)
   const handleSelectCompany = (recordKey: string, overridePhone?: string) => {
     setSelectedRecordKey(recordKey);
     const rec = catalogRecords.find((r) => r.recordKey === recordKey);
+    setSelectedRecordId(rec?.id || '');
     if (rec) {
       const primaryPhone =
         overridePhone ||
@@ -827,6 +1080,7 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
         rec.company?.phone ||
         '';
       setPhoneInput(primaryPhone ? formatPhoneQuick(primaryPhone) || primaryPhone : '');
+      void verifyProductsOnServer(rec);
     } else {
       setPhoneInput(overridePhone ? formatPhoneQuick(overridePhone) || overridePhone : '');
     }
@@ -880,131 +1134,13 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
     setQuickStorePassword('');
     const nextKey = makeRecordKey(created.id, created.slug || created.name);
     setSelectedRecordKey(nextKey);
+    setSelectedRecordId(created.id);
     setPhoneInput(formatPhoneQuick(cleanPhone) || cleanPhone);
     setTimeout(() => {
       refreshServerCatalog();
     }, 350);
     showToast('success', 'Empresa Cadastrada!', `"${created.name}" foi vinculada ao celular ${formatPhoneQuick(cleanPhone)}.`);
   };
-
-  // Live Cloud & Server Product Update Verification for the selected store (works for unpaid, expired, and paid stores alike)
-  const verifyProductsOnServer = useCallback(
-    async (targetRec?: CatalogRecord | null) => {
-      const rec = targetRec || selectedRecord;
-      if (!rec) return;
-
-      setServerVerify({
-        recordKey: rec.recordKey,
-        loading: true,
-        serverProducts: []
-      });
-
-      try {
-        let data: any = null;
-
-        // 1. Check cloud Firestore when Admin is authenticated (or publicCatalog fallback)
-        if (isFirebaseAdmin) {
-          const allCloud = await fetchAllFirestoreStoresOnce().catch(() => []);
-          const cloudMatch = allCloud.find(
-            (cs) =>
-              cs.company?.id === rec.id ||
-              sanitizeSlug(cs.slug) === sanitizeSlug(rec.slug)
-          );
-          if (cloudMatch) {
-            data = cloudMatch;
-          }
-        }
-
-        // 2. Also query Express backend if reachable and not yet resolved (or merge newest timestamp)
-        if (!isStaticPublicHost()) {
-          const res = await fetch(
-            `/api/stores/${encodeURIComponent(rec.slug)}?companyId=${encodeURIComponent(rec.id)}&t=${Date.now()}`,
-            { cache: 'no-store' }
-          ).catch(() => null);
-          const ct = res?.headers.get('content-type') || '';
-          if (res && res.ok && ct.includes('application/json')) {
-            const apiJson = await res.json().catch(() => null);
-            if (apiJson && !apiJson.isPlaceholder) {
-              const apiMs = apiJson.updatedAt ? new Date(apiJson.updatedAt).getTime() : 0;
-              const cloudMs = data?.updatedAt ? new Date(data.updatedAt).getTime() : 0;
-              if (!data || apiMs > cloudMs) {
-                data = apiJson;
-              }
-            } else if (!data) {
-              data = apiJson;
-            }
-          }
-        }
-
-        // 3. PublicCatalog fallback if still empty
-        if (!data || data.isPlaceholder) {
-          const pubFallback = await fetchPublicCatalogFromFirestore(rec.slug).catch(() => null);
-          if (pubFallback) {
-            data = pubFallback;
-          }
-        }
-
-        if (!data) {
-          throw new Error(
-            !isFirebaseAdmin
-              ? 'Conecte a Nuvem Google acima para consultar os dados atualizados de qualquer celular.'
-              : 'Ainda não foi possível localizar os dados sincronizados na nuvem.'
-          );
-        }
-
-        const srvProducts: Product[] = Array.isArray(data?.products) ? data.products : [];
-        const diffs: string[] = [];
-
-        if (data?.isPlaceholder) {
-          diffs.push('Loja ainda não enviada à nuvem ou aguardando primeira sincronização.');
-        } else {
-          if (srvProducts.length !== rec.products.length) {
-            diffs.push(`Quantidade diferente: Painel tem ${rec.products.length} e Nuvem/Servidor tem ${srvProducts.length}.`);
-          }
-          for (const localProd of rec.products) {
-            const srvMatch = srvProducts.find(
-              (sp) => sp.id === localProd.id || sp.name.trim().toLowerCase() === localProd.name.trim().toLowerCase()
-            );
-            if (!srvMatch) {
-              diffs.push(`Produto "${localProd.name}" ainda não encontrado na nuvem.`);
-            } else {
-              if (Number(srvMatch.salePrice) !== Number(localProd.salePrice)) {
-                diffs.push(
-                  `"${localProd.name}": preço local ${formatCurrency(localProd.salePrice)} ≠ nuvem ${formatCurrency(srvMatch.salePrice)}.`
-                );
-              }
-              if (Number(srvMatch.currentStock) !== Number(localProd.currentStock)) {
-                diffs.push(
-                  `"${localProd.name}": estoque local ${localProd.currentStock} ≠ nuvem ${srvMatch.currentStock}.`
-                );
-              }
-            }
-          }
-        }
-
-        setServerVerify({
-          recordKey: rec.recordKey,
-          loading: false,
-          checkedAt: new Date().toLocaleTimeString('pt-BR'),
-          serverUpdatedAt: data?.updatedAt || null,
-          serverProducts: srvProducts,
-          serverSubscriptionStatus: data?.subscriptionStatus || null,
-          isSyncedMatch: diffs.length === 0 && !data?.isPlaceholder,
-          diffs
-        });
-
-        await refreshServerCatalog();
-      } catch (err: any) {
-        setServerVerify({
-          recordKey: rec.recordKey,
-          loading: false,
-          serverProducts: [],
-          error: err?.message || 'Falha ao consultar nuvem/servidor'
-        });
-      }
-    },
-    [selectedRecord, refreshServerCatalog, isFirebaseAdmin]
-  );
 
   const handleForceSyncSelectedToServer = async (rec: CatalogRecord) => {
     setIsSyncingStore(true);
@@ -1052,22 +1188,42 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
     );
   }, [phoneInput, selectedRecord]);
 
-  // Build clean company URL + full payload URL for internal server binding
-  const cleanDirectUrl = useMemo(() => {
-    if (!selectedRecord) return '';
-    return buildStoreCleanUrl(selectedRecord.company, selectedRecord.paymentSettings);
+  const resolvedSelectedCompany = useMemo(() => {
+    if (!selectedRecord) return null;
+    return { ...selectedRecord.company, slug: selectedRecord.slug };
   }, [selectedRecord]);
 
+  // Build clean company URL + full payload URL for internal server binding
+  const cleanDirectUrl = useMemo(() => {
+    if (!selectedRecord || !resolvedSelectedCompany) return '';
+    return buildStoreCleanUrl(resolvedSelectedCompany, selectedRecord.paymentSettings);
+  }, [selectedRecord, resolvedSelectedCompany]);
+
+  const isVerifyActiveForSelected = Boolean(
+    selectedRecord &&
+    serverVerify &&
+    (serverVerify.recordKey === selectedRecord.recordKey || serverVerify.sourceRecordKey === selectedRecord.recordKey)
+  );
+
+  const selectedExactProducts = useMemo<Product[]>(() => {
+    if (!selectedRecord) return [];
+    if (isVerifyActiveForSelected && serverVerify && !serverVerify.loading && !serverVerify.error) {
+      return Array.isArray(serverVerify.serverProducts) ? serverVerify.serverProducts : [];
+    }
+    const verifiedRec = verifiedRecordsByKey[selectedRecord.recordKey] || selectedRecord;
+    return Array.isArray(verifiedRec.products) ? verifiedRec.products : [];
+  }, [selectedRecord, isVerifyActiveForSelected, serverVerify, verifiedRecordsByKey]);
+
   const directShareUrl = useMemo(() => {
-    if (!selectedRecord) return '';
+    if (!selectedRecord || !resolvedSelectedCompany) return '';
     return buildStoreShareUrl(
-      selectedRecord.company,
+      resolvedSelectedCompany,
       selectedRecord.paymentSettings,
       selectedRecord.activeSeller || undefined,
-      selectedRecord.products,
+      selectedExactProducts,
       effectivePhone || undefined
     );
-  }, [selectedRecord, effectivePhone]);
+  }, [selectedRecord, resolvedSelectedCompany, selectedExactProducts, effectivePhone]);
 
   // Live store URL on the active origin (works immediately on preview & dev server)
   const liveOriginStoreUrl = useMemo(() => {
@@ -1081,35 +1237,24 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
 
   const regenerateShortLink = useCallback(
     async (forceRefresh = false) => {
-      if (!selectedRecord || !directShareUrl) return;
+      if (!selectedRecord || !resolvedSelectedCompany || !directShareUrl) return;
       if (forceRefresh) {
         setIsSyncingStore(true);
-        // Push any local-only non-placeholder stores so the server catalog has all device stores
-        for (const locRec of localRecords) {
-          if (!isEmptyPlaceholderRecord(locRec) && (locRec.source === 'local' || locRec.recordKey === selectedRecord.recordKey)) {
-            await syncStoreToServer(
-              locRec.company,
-              locRec.paymentSettings,
-              locRec.activeSeller || undefined,
-              locRec.products,
-              { setAsActive: false }
-            ).catch(() => {});
-          }
-        }
         await refreshServerCatalog();
         if (isSearchActive) {
           await runServerSearch(searchQuery, false);
         }
+        await verifyProductsOnServer(selectedRecord);
         setIsSyncingStore(false);
       }
 
       setIsGeneratingLink(true);
       try {
-        const res = await shortenUrl(directShareUrl, selectedRecord.company.name, {
-          company: selectedRecord.company,
+        const res = await shortenUrl(directShareUrl, resolvedSelectedCompany.name, {
+          company: resolvedSelectedCompany,
           paymentSettings: selectedRecord.paymentSettings,
           activeSeller: selectedRecord.activeSeller || undefined,
-          products: selectedRecord.products,
+          products: selectedExactProducts,
           zap: effectivePhone || undefined
         });
         setShortUrl(res && !res.includes('?p=') ? res : cleanDirectUrl);
@@ -1117,7 +1262,7 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
           showToast(
             'success',
             'Lista e Links Atualizados!',
-            `${selectedRecord.company.name} com ${selectedRecord.products.length} produtos sincronizados.`
+            `${resolvedSelectedCompany.name} com ${selectedExactProducts.length} produtos confirmados.`
           );
         }
       } catch {
@@ -1126,21 +1271,21 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
         setIsGeneratingLink(false);
       }
     },
-    [selectedRecord, directShareUrl, cleanDirectUrl, effectivePhone, localRecords, refreshServerCatalog, isSearchActive, runServerSearch, searchQuery, showToast]
+    [selectedRecord, resolvedSelectedCompany, directShareUrl, cleanDirectUrl, effectivePhone, selectedExactProducts, refreshServerCatalog, isSearchActive, runServerSearch, searchQuery, verifyProductsOnServer, showToast]
   );
 
   useEffect(() => {
     let active = true;
-    if (!selectedRecord || !directShareUrl) {
+    if (!selectedRecord || !resolvedSelectedCompany || !directShareUrl) {
       setShortUrl('');
       return;
     }
     setIsGeneratingLink(true);
-    shortenUrl(directShareUrl, selectedRecord.company.name, {
-      company: selectedRecord.company,
+    shortenUrl(directShareUrl, resolvedSelectedCompany.name, {
+      company: resolvedSelectedCompany,
       paymentSettings: selectedRecord.paymentSettings,
       activeSeller: selectedRecord.activeSeller || undefined,
-      products: selectedRecord.products,
+      products: selectedExactProducts,
       zap: effectivePhone || undefined
     })
       .then((res) => {
@@ -1155,20 +1300,20 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
     return () => {
       active = false;
     };
-  }, [selectedRecord?.recordKey, selectedRecord?.company?.name, directShareUrl, cleanDirectUrl, effectivePhone]);
+  }, [selectedRecord?.recordKey, resolvedSelectedCompany, directShareUrl, cleanDirectUrl, effectivePhone, selectedExactProducts]);
 
   const finalShareUrl = shortUrl && !shortUrl.includes('?p=') ? shortUrl : cleanDirectUrl;
 
   const shareMessage = useMemo(() => {
-    if (!selectedRecord || !finalShareUrl) return '';
+    if (!selectedRecord || !resolvedSelectedCompany || !finalShareUrl) return '';
     return buildStoreShareMessage(
-      selectedRecord.company,
+      resolvedSelectedCompany,
       finalShareUrl,
       selectedRecord.activeSeller || undefined,
       selectedRecord.paymentSettings,
-      selectedRecord.products
+      selectedExactProducts
     );
-  }, [selectedRecord, finalShareUrl]);
+  }, [selectedRecord, resolvedSelectedCompany, finalShareUrl, selectedExactProducts]);
 
   const whatsappShareHref = useMemo(() => {
     if (!shareMessage) return '#';
@@ -1193,21 +1338,54 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
     return `https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(finalShareUrl)}`;
   }, [finalShareUrl]);
 
-  const handleLoadRecordInWorkspace = (rec: CatalogRecord) => {
-    loadCatalogStoreForAdminTest({
-      company: rec.company,
-      paymentSettings: rec.paymentSettings,
-      activeSeller: rec.activeSeller,
-      products: rec.products,
-      subscriptionStatus: rec.subscriptionStatus || undefined
-    });
-    showToast(
-      'success',
-      'Empresa Carregada para Teste!',
-      `"${rec.company.name}" (${rec.products.length} produtos) está ativa agora na Área Restrita e na Loja.`
-    );
-    if (onStoreLoadedForTest) {
-      onStoreLoadedForTest();
+  const handleLoadRecordInWorkspace = async (rec: CatalogRecord) => {
+    setLoadingWorkspaceKey(rec.recordKey);
+    try {
+      const cachedVerified = verifiedRecordsByKey[rec.recordKey];
+      const isMatchedLiveVerify = Boolean(
+        serverVerify &&
+        (serverVerify.recordKey === rec.recordKey || serverVerify.sourceRecordKey === rec.recordKey) &&
+        !serverVerify.loading &&
+        !serverVerify.error
+      );
+
+      let targetRec: CatalogRecord = cachedVerified || rec;
+      let exactProducts: Product[] = stripForeignSeedProducts(
+        isMatchedLiveVerify && serverVerify
+          ? (Array.isArray(serverVerify.serverProducts) ? serverVerify.serverProducts : [])
+          : (Array.isArray(targetRec.products) ? targetRec.products : []),
+        targetRec.slug
+      );
+
+      // Always verify live cloud/server products before loading if not just verified on this exact record
+      if (!isMatchedLiveVerify) {
+        const liveVerified = await verifyProductsOnServer(rec);
+        if (liveVerified) {
+          targetRec = liveVerified;
+          exactProducts = stripForeignSeedProducts(
+            Array.isArray(liveVerified.products) ? liveVerified.products : [],
+            liveVerified.slug
+          );
+        }
+      }
+
+      loadCatalogStoreForAdminTest({
+        company: { ...targetRec.company, slug: targetRec.slug },
+        paymentSettings: targetRec.paymentSettings,
+        activeSeller: targetRec.activeSeller,
+        products: exactProducts,
+        subscriptionStatus: targetRec.subscriptionStatus || undefined
+      });
+      showToast(
+        'success',
+        'Empresa Carregada na Área Restrita!',
+        `"${targetRec.company.name}" (${exactProducts.length} produtos exatos) vinculada agora na Área Restrita e na Loja.`
+      );
+      if (onStoreLoadedForTest) {
+        onStoreLoadedForTest();
+      }
+    } finally {
+      setLoadingWorkspaceKey('');
     }
   };
 
@@ -1481,10 +1659,7 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
                       <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
                         <button
                           type="button"
-                          onClick={() => {
-                            handleSelectCompany(rec.recordKey, matchedPhone);
-                            verifyProductsOnServer(rec);
-                          }}
+                          onClick={() => handleSelectCompany(rec.recordKey, matchedPhone)}
                           className={`px-2.5 py-1.5 rounded-lg text-[11px] font-black flex items-center gap-1 cursor-pointer transition-all ${
                             isActiveRec
                               ? 'bg-cyan-400 text-slate-950'
@@ -1496,11 +1671,12 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleLoadRecordInWorkspace(rec)}
-                          className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] font-black flex items-center gap-1 cursor-pointer transition-all"
+                          disabled={loadingWorkspaceKey === rec.recordKey}
+                          onClick={() => void handleLoadRecordInWorkspace(rec)}
+                          className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] font-black flex items-center gap-1 cursor-pointer transition-all disabled:opacity-60"
                         >
                           <Wrench className="w-3 h-3" />
-                          <span>Abrir na Restrita</span>
+                          <span>{loadingWorkspaceKey === rec.recordKey ? 'Abrindo...' : 'Abrir na Restrita'}</span>
                         </button>
                       </div>
                     </div>
@@ -1665,7 +1841,7 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
                     </span>
                   )}
                   <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">
-                    {selectedRecord.products.length} produto{selectedRecord.products.length === 1 ? '' : 's'}
+                    {selectedExactProducts.length} produto{selectedExactProducts.length === 1 ? '' : 's'}
                   </span>
                   {effectivePhone && (
                     <span className="px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-200 text-[10px] font-mono font-bold">
@@ -1678,7 +1854,7 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
                     ? `Empresa sem pagamento (${selectedClassification.isTrialExpired ? 'teste grátis de 2 dias vencido' : 'dentro do período de teste de 2 dias'}). Você pode abrir na Área Restrita para cadastrar/editar produtos e checar abaixo se está atualizando no servidor.`
                     : phoneCleanDigits.length >= 8 && !isPhoneLinkedToSelected
                     ? `Atenção: o número digitado ainda não está vinculado ao cadastro de "${selectedRecord.company.name}". O link abaixo usará este número para teste.`
-                    : selectedRecord.products.length === 0
+                    : selectedExactProducts.length === 0
                     ? 'Esta empresa ainda não possui produtos cadastrados.'
                     : 'Catálogo isolado e atualizado! O link entrega apenas os produtos e o celular desta empresa.'}
                 </p>
@@ -1717,12 +1893,13 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
 
               <button
                 type="button"
-                onClick={() => handleLoadRecordInWorkspace(selectedRecord)}
-                className="px-3 py-2 bg-cyan-500 hover:bg-cyan-400 text-slate-950 rounded-xl text-[11px] font-black flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-sm"
+                disabled={loadingWorkspaceKey === selectedRecord.recordKey}
+                onClick={() => void handleLoadRecordInWorkspace(selectedRecord)}
+                className="px-3 py-2 bg-cyan-500 hover:bg-cyan-400 text-slate-950 rounded-xl text-[11px] font-black flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-sm disabled:opacity-60"
                 title="Abrir os produtos, custos, estoque e configurações desta empresa na Área Restrita"
               >
                 <Wrench className="w-3.5 h-3.5" />
-                <span>Testar / Editar na Área Restrita</span>
+                <span>{loadingWorkspaceKey === selectedRecord.recordKey ? 'Abrindo...' : 'Testar / Editar na Área Restrita'}</span>
               </button>
 
               <button
@@ -1764,7 +1941,7 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
       )}
 
       {/* RESULTADO DA VERIFICAÇÃO AO VIVO DE PRODUTOS NO SERVIDOR */}
-      {selectedRecord && serverVerify && serverVerify.recordKey === selectedRecord.recordKey && (
+      {isVerifyActiveForSelected && serverVerify && (
         <div
           data-testid="admin-server-verify-box"
           className={`p-3.5 rounded-xl border space-y-2.5 ${
@@ -1854,7 +2031,7 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <span className="text-[10px] font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
               <Package className="w-3.5 h-3.5 text-emerald-400" />
-              Produtos desta empresa ({selectedRecord.products.length})
+              Produtos desta empresa ({selectedExactProducts.length})
             </span>
             <span className="text-[10px] text-emerald-300 font-bold flex items-center gap-1">
               <ShieldCheck className="w-3.5 h-3.5" />
@@ -1862,13 +2039,13 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
             </span>
           </div>
 
-          {selectedRecord.products.length === 0 ? (
+          {selectedExactProducts.length === 0 ? (
             <div className="py-4 text-center text-xs text-slate-400 border border-dashed border-slate-700 rounded-lg">
               Nenhum produto cadastrado nesta empresa.
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-44 overflow-y-auto pr-1">
-              {selectedRecord.products.map((prod) => (
+              {selectedExactProducts.map((prod) => (
                 <div
                   key={prod.id}
                   className="px-2.5 py-1.5 bg-slate-900 border border-slate-800 rounded-lg flex items-center justify-between gap-2"
@@ -1925,7 +2102,7 @@ export const AdminShareTestPanel: React.FC<AdminShareTestPanelProps> = ({ onStor
             <div className="text-[10px] text-emerald-300 flex items-center gap-1.5">
               <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
               <span>
-                Link limpo entrega {selectedRecord.products.length} produtos de "{selectedRecord.company.name}"
+                Link limpo entrega {selectedExactProducts.length} produtos de "{selectedRecord.company.name}"
                 {effectivePhone ? ` no WhatsApp ${formatPhoneQuick(effectivePhone) || effectivePhone}` : ''}.
               </span>
             </div>

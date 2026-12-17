@@ -5,7 +5,7 @@ import path from 'path';
 
 const isProduction = process.env.NODE_ENV === 'production';
 const PORT = 3000;
-const SERVER_APP_VERSION = '88';
+const SERVER_APP_VERSION = '92';
 
 const app = express();
 app.use(express.json({ limit: '15mb' }));
@@ -76,7 +76,7 @@ app.get('/api/live-sync', (req, res) => {
   });
 });
 
-const readDb = (): Record<string, any> => {
+const readDbRaw = (): Record<string, any> => {
   try {
     if (fs.existsSync(DB_PATH)) {
       const content = fs.readFileSync(DB_PATH, 'utf-8');
@@ -156,6 +156,135 @@ const foldTextServer = (val?: string): string =>
     .replace(/\s+/g, ' ')
     .trim();
 
+const DEFAULT_SEED_IDS_SERVER = new Set([
+  'prod-gloss-01',
+  'prod-colher-sopa-01',
+  'prod-colher-sopa-02',
+  'prod-colher-sopa-03',
+  'prod-colher-01',
+  'prod-colher-02',
+  'prod-prato-01'
+]);
+
+const DEFAULT_SEED_SKUS_SERVER = new Set([
+  'PROD-GLOSS',
+  'PROD-COLHER-SOPA-1',
+  'PROD-COLHER-SOPA-2',
+  'PROD-COLHER-SOPA-3',
+  'PROD-COLHER-1',
+  'PROD-COLHER-2',
+  'PROD-PRATO-1'
+]);
+
+const DEFAULT_SEED_BARCODES_SERVER = new Set([
+  '789100000001',
+  '789100000002',
+  '789100000003',
+  '789100000004',
+  '789100000005',
+  '789100000006',
+  '789100000007'
+]);
+
+const DEMO_SEED_IDS_SERVER = new Set([
+  'demo-1',
+  'demo-2',
+  'demo-3',
+  'demo-4',
+  'demo-5'
+]);
+
+const DEMO_SEED_SKUS_SERVER = new Set([
+  'CD-200-W',
+  'PR-210-B',
+  'GD-300-D',
+  'MTX-AL-08',
+  'SAC-4050-B'
+]);
+
+const DEMO_SEED_BARCODES_SERVER = new Set([
+  '7891234560012',
+  '7891234560029',
+  '7891234560036',
+  '7891234560043',
+  '7891234560067'
+]);
+
+const DEFAULT_SEED_NAMES_FOLDED_SERVER = new Set([
+  'glosss',
+  'colher de sopa',
+  'colher 1',
+  'colher 2',
+  'prato 15 cm'
+]);
+
+const isForeignSeedProductItemServer = (p: any, storeSlug?: string): boolean => {
+  if (!p || typeof p !== 'object') return false;
+  if (normalizeSlug(storeSlug || '') === 'maquiagemtop') return false;
+  const id = String(p.id || '').trim();
+  const sku = String(p.sku || '').trim().toUpperCase();
+  const barcode = String(p.barcode || '').trim();
+  const updatedAt = String(p.updatedAt || '').trim();
+  const foldedName = foldTextServer(p.name || '');
+
+  if (id && (DEFAULT_SEED_IDS_SERVER.has(id) || DEMO_SEED_IDS_SERVER.has(id))) return true;
+  if (id && (/^p_share_\d+$/i.test(id) || /^shared_\d+$/i.test(id))) return true;
+  if (sku && barcode && DEFAULT_SEED_SKUS_SERVER.has(sku) && DEFAULT_SEED_BARCODES_SERVER.has(barcode)) return true;
+  if (sku && barcode && DEMO_SEED_SKUS_SERVER.has(sku) && DEMO_SEED_BARCODES_SERVER.has(barcode)) return true;
+  if (updatedAt === '2026-11-10T12:00:00.000Z' && foldedName && DEFAULT_SEED_NAMES_FOLDED_SERVER.has(foldedName)) return true;
+  return false;
+};
+
+const stripForeignSeedProductsServer = (products: any[], storeSlug?: string): any[] => {
+  if (!Array.isArray(products) || products.length === 0) return [];
+  if (normalizeSlug(storeSlug || '') === 'maquiagemtop') return products;
+  return products.filter((p) => !isForeignSeedProductItemServer(p, storeSlug));
+};
+
+const readDb = (): Record<string, any> => {
+  const db = readDbRaw();
+  let modified = false;
+  for (const [k, rec] of Object.entries(db)) {
+    if (k.startsWith('_') || !rec || typeof rec !== 'object' || Array.isArray(rec)) continue;
+    const recSlug = normalizeSlug(rec.slug || rec.company?.slug || rec.company?.name || k);
+    if (Array.isArray(rec.products) && recSlug !== 'maquiagemtop') {
+      const cleaned = stripForeignSeedProductsServer(rec.products, recSlug);
+      if (cleaned.length !== rec.products.length) {
+        rec.products = cleaned;
+        rec.productsCount = cleaned.length;
+        modified = true;
+      }
+    }
+  }
+  if (db['_latest'] && typeof db['_latest'] === 'object') {
+    const lSlug = normalizeSlug(db['_latest'].slug || db['_latest'].company?.slug || db['_latest'].company?.name || '');
+    if (Array.isArray(db['_latest'].products) && lSlug !== 'maquiagemtop') {
+      const cleaned = stripForeignSeedProductsServer(db['_latest'].products, lSlug);
+      if (cleaned.length !== db['_latest'].products.length) {
+        db['_latest'].products = cleaned;
+        modified = true;
+      }
+    }
+  }
+  if (db['_shortLinks'] && typeof db['_shortLinks'] === 'object') {
+    for (const sl of Object.values(db['_shortLinks'] as Record<string, any>)) {
+      if (!sl || typeof sl !== 'object') continue;
+      const slSlug = normalizeSlug(sl.slug || sl.storeName || sl.company?.slug || sl.company?.name || '');
+      if (Array.isArray(sl.products) && slSlug !== 'maquiagemtop') {
+        const cleaned = stripForeignSeedProductsServer(sl.products, slSlug);
+        if (cleaned.length !== sl.products.length) {
+          sl.products = cleaned;
+          modified = true;
+        }
+      }
+    }
+  }
+  if (modified) {
+    writeDb(db);
+  }
+  return db;
+};
+
 const normalizeCanonPhoneServer = (phone?: string): string => {
   let d = String(phone || '').replace(/\D/g, '');
   if (!d) return '';
@@ -232,11 +361,102 @@ const phoneMatchesQueryServer = (storedPhone: string, queryRaw: string): number 
   return 0;
 };
 
+const isSyntheticStoreIdServer = (id?: string, slug?: string): boolean => {
+  const cleanId = String(id || '').trim();
+  if (!cleanId || isPlaceholderSlug(cleanId)) return true;
+  const slugNorm = normalizeSlug(slug || '');
+  const slugAlnum = cleanSlugAlphanumeric(slug || '');
+  const slugUnderscore = slugNorm.replace(/-/g, '_');
+  const idLower = cleanId.toLowerCase();
+  if (slugNorm && (idLower === slugNorm || idLower === slugAlnum)) return true;
+  if (
+    slugAlnum &&
+    (idLower === `empresa_${slugAlnum}` ||
+      idLower === `empresa_${slugUnderscore}` ||
+      idLower === `empresa_${slugNorm}`)
+  ) {
+    return true;
+  }
+  return false;
+};
+
+const phonesMatchExactServer = (a?: string, b?: string): boolean => {
+  const ca = normalizeCanonPhoneServer(a);
+  const cb = normalizeCanonPhoneServer(b);
+  if (ca.length < 8 || cb.length < 8) return false;
+  if (ca === cb) return true;
+  if (ca.length >= 10 && cb.length >= 10 && ca.slice(0, 2) === cb.slice(0, 2) && ca.slice(-8) === cb.slice(-8)) {
+    return true;
+  }
+  if ((ca.length <= 9 || cb.length <= 9) && ca.slice(-8) === cb.slice(-8)) {
+    return true;
+  }
+  return false;
+};
+
+const phonesOverlapServer = (listA: string[], listB: string[]): boolean => {
+  if (!Array.isArray(listA) || !Array.isArray(listB) || listA.length === 0 || listB.length === 0) return false;
+  return listA.some((a) => listB.some((b) => phonesMatchExactServer(a, b)));
+};
+
+const sameTenantRecordServer = (
+  candidate: any,
+  incomingCompId: string,
+  incomingSlug: string,
+  incomingPhones: string[]
+): boolean => {
+  if (!candidate || typeof candidate !== 'object') return false;
+  const candId = String(candidate.company?.id || candidate.companyId || '').trim();
+  const candSlug = normalizeSlug(candidate.slug || candidate.company?.slug || candidate.company?.name || candidate.storeName || '');
+  const normInSlug = normalizeSlug(incomingSlug || '');
+  const candPhones = collectStorePhones(candidate);
+  const inPhones = Array.isArray(incomingPhones) ? incomingPhones : [];
+
+  const candHasSpecificId = !isSyntheticStoreIdServer(candId, candSlug);
+  const inHasSpecificId = !isSyntheticStoreIdServer(incomingCompId, normInSlug);
+
+  if (candHasSpecificId && inHasSpecificId) {
+    const isAutoPromoPair =
+      ((/^store_/i.test(candId) && /^empresa_/i.test(incomingCompId) && incomingCompId !== 'empresa_principal') ||
+       (/^store_/i.test(incomingCompId) && /^empresa_/i.test(candId) && candId !== 'empresa_principal')) &&
+      normInSlug &&
+      candSlug &&
+      !isPlaceholderSlug(normInSlug) &&
+      normInSlug === candSlug &&
+      phonesOverlapServer(candPhones, inPhones);
+    if (candId !== incomingCompId && !isAutoPromoPair) return false;
+    if (candPhones.length > 0 && inPhones.length > 0 && !phonesOverlapServer(candPhones, inPhones)) {
+      return false;
+    }
+    return true;
+  }
+
+  // At least one side has synthetic/placeholder ID: enforce strict phone isolation
+  if (candPhones.length > 0 && inPhones.length > 0) {
+    if (!phonesOverlapServer(candPhones, inPhones)) return false;
+    if (normInSlug && candSlug && !isPlaceholderSlug(normInSlug) && !isPlaceholderSlug(candSlug) && normInSlug !== candSlug) {
+      return false;
+    }
+    return true;
+  }
+
+  // Never merge a phone-less record with a phone-owned record unless both carry the exact same non-synthetic ID (handled above)
+  if (candPhones.length !== inPhones.length) return false;
+
+  return Boolean(
+    normInSlug &&
+    candSlug &&
+    !isPlaceholderSlug(normInSlug) &&
+    normInSlug === candSlug &&
+    (!candId || !incomingCompId || candId === incomingCompId)
+  );
+};
+
 const findAllStoresByPhone = (db: Record<string, any>, phoneInput: string): any[] => {
   const rawDigits = String(phoneInput || '').replace(/\D/g, '');
   if (rawDigits.length < 3) return [];
 
-  const byIdentity = new Map<string, { store: any; score: number }>();
+  const buckets: Array<{ store: any; score: number }> = [];
 
   const considerStore = (s: any) => {
     if (!s || typeof s !== 'object') return;
@@ -257,16 +477,22 @@ const findAllStoresByPhone = (db: Record<string, any>, phoneInput: string): any[
     if (bestScore === 0) return;
 
     const compId = String(s.company?.id || s.companyId || '').trim();
-    const hasSpecificId = Boolean(compId && !isPlaceholderSlug(compId));
-    const identityKey = `${hasSpecificId ? compId : ''}::${normS}`;
-    const existing = byIdentity.get(identityKey);
     const sTime = new Date(s.updatedAt || 0).getTime();
-    const eTime = existing ? new Date(existing.store.updatedAt || 0).getTime() : -1;
     const sCount = products.length;
-    const eCount = existing && Array.isArray(existing.store.products) ? existing.store.products.length : -1;
 
-    if (!existing || bestScore > existing.score || (bestScore === existing.score && (sTime > eTime || (sTime === eTime && sCount > eCount)))) {
-      byIdentity.set(identityKey, { store: s, score: bestScore });
+    const existingIdx = buckets.findIndex((b) => sameTenantRecordServer(b.store, compId, normS, phones));
+    if (existingIdx === -1) {
+      buckets.push({ store: s, score: bestScore });
+    } else {
+      const existing = buckets[existingIdx];
+      const eTime = new Date(existing.store.updatedAt || 0).getTime();
+      const eCount = Array.isArray(existing.store.products) ? existing.store.products.length : -1;
+      if (
+        bestScore > existing.score ||
+        (bestScore === existing.score && (sTime > eTime || (sTime === eTime && sCount > eCount)))
+      ) {
+        buckets[existingIdx] = { store: s, score: bestScore };
+      }
     }
   };
 
@@ -282,8 +508,7 @@ const findAllStoresByPhone = (db: Record<string, any>, phoneInput: string): any[
     }
   }
 
-  const results = Array.from(byIdentity.values());
-  results.sort((a, b) => {
+  buckets.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
     const tDiff = new Date(b.store.updatedAt || 0).getTime() - new Date(a.store.updatedAt || 0).getTime();
     if (tDiff !== 0) return tDiff;
@@ -291,17 +516,22 @@ const findAllStoresByPhone = (db: Record<string, any>, phoneInput: string): any[
     const pB = Array.isArray(b.store.products) ? b.store.products.length : 0;
     return pB - pA;
   });
-  return results.map(r => r.store);
+  return buckets.map((r) => r.store);
 };
 
 const findStoreByPhone = (db: Record<string, any>, phoneInput: string): any | null => {
   const variants = normalizePhoneVariants(phoneInput);
-  if (variants.length > 0) {
+  const inputCanon = normalizeCanonPhoneServer(phoneInput);
+  if (variants.length > 0 && inputCanon.length >= 8) {
     const phoneIndex = db['_phoneIndex'] || {};
     for (const v of variants) {
       const indexedSlug = phoneIndex[v];
       if (indexedSlug && !isPlaceholderSlug(indexedSlug) && db[indexedSlug] && !String(indexedSlug).startsWith('_')) {
-        return db[indexedSlug];
+        const candidate = db[indexedSlug];
+        const candPhones = collectStorePhones(candidate);
+        if (candPhones.some((cp) => phonesMatchExactServer(cp, inputCanon))) {
+          return candidate;
+        }
       }
     }
   }
@@ -319,7 +549,9 @@ const sanitizeSubscriptionStatus = (
 ) => {
   const normSlug = normalizeSlug(slug || '');
   const cleanId = String(companyId || '').trim();
-  const isRootAdminStore = cleanId === 'empresa_principal' || normSlug === 'maquiagemtop';
+  const isRootAdminStore =
+    normSlug === 'maquiagemtop' ||
+    (cleanId === 'empresa_principal' && isPlaceholderSlug(normSlug));
   const defaultTrialStart = fallbackCreatedAt || existingSub?.trialStartDate || new Date().toISOString();
 
   const isMasterSub = (s: any) => Boolean(
@@ -376,8 +608,13 @@ const sanitizeSubscriptionStatus = (
 const sanitizePublicStore = (store: any) => {
   if (!store || typeof store !== 'object') return store;
   const { accessPassword, ...rest } = store;
+  const storeSlugHint = normalizeSlug(rest.slug || rest.company?.slug || rest.company?.name || rest.storeName || '');
+  const safeProducts = Array.isArray(rest.products)
+    ? stripForeignSeedProductsServer(rest.products, storeSlugHint)
+    : rest.products;
   return {
     ...rest,
+    ...(Array.isArray(safeProducts) ? { products: safeProducts, productsCount: safeProducts.length } : {}),
     hasPassword: Boolean(accessPassword && String(accessPassword).trim().length >= 4)
   };
 };
@@ -450,19 +687,32 @@ app.post('/api/stores/:slug', (req, res) => {
     } = req.body;
     const db = readDb();
 
-    const incomingCompanyId = company?.id ? String(company.id).trim() : '';
+    let incomingCompanyId = company?.id ? String(company.id).trim() : '';
+    const incomingPhonesAll = collectStorePhones({ company, paymentSettings, activeSeller, registeredPhones });
     const hasSpecificCompanyId = Boolean(incomingCompanyId && !isPlaceholderSlug(incomingCompanyId));
-    const byCompId = hasSpecificCompanyId && db[incomingCompanyId] ? db[incomingCompanyId] : null;
+    // Promote placeholder/default companyId to a unique tenant ID whenever registering/syncing a non-maquiagemtop company with its own phone
+    if (
+      (!incomingCompanyId || incomingCompanyId === 'empresa_principal') &&
+      !isPlaceholderSlug(slug) &&
+      slug !== 'maquiagemtop'
+    ) {
+      const nonAdminPhone = incomingPhonesAll.find((p) => !p.endsWith('993192405'));
+      if (nonAdminPhone) {
+        const cleanIdSlug = slug.replace(/^empresa[_-]+/i, '');
+        incomingCompanyId = `empresa_${cleanIdSlug.replace(/-/g, '_')}_${nonAdminPhone.slice(-4)}`;
+      }
+    }
+    const effectiveSpecificId = Boolean(incomingCompanyId && !isPlaceholderSlug(incomingCompanyId));
+    const byCompId = effectiveSpecificId && db[incomingCompanyId] ? db[incomingCompanyId] : null;
 
     // Never allow a placeholder slug alone to overwrite a shared key across distinct companies,
     // and ensure stores registered with a placeholder name + real phone still persist under a phone-based slug
-    if (isPlaceholderSlug(slug) && hasSpecificCompanyId) {
+    if (isPlaceholderSlug(slug) && effectiveSpecificId) {
       const idTail = incomingCompanyId.replace(/[^a-z0-9]/gi, '').slice(-6) || Math.random().toString(36).slice(2, 8);
       slug = `loja-${idTail}`;
       cleanSlug = `loja${idTail}`;
-    } else if (isPlaceholderSlug(slug) && !hasSpecificCompanyId) {
-      const draftPhones = collectStorePhones({ company, paymentSettings, activeSeller, registeredPhones });
-      const nonAdminPhone = draftPhones.find((p) => !p.endsWith('993192405'));
+    } else if (isPlaceholderSlug(slug) && !effectiveSpecificId) {
+      const nonAdminPhone = incomingPhonesAll.find((p) => !p.endsWith('993192405'));
       if (nonAdminPhone) {
         const phoneTail = nonAdminPhone.slice(-8);
         slug = `loja-${phoneTail}`;
@@ -470,24 +720,35 @@ app.post('/api/stores/:slug', (req, res) => {
       }
     }
 
-    // Strict per-tenant isolation: prevent one company from overwriting another company's slug
-    if (hasSpecificCompanyId) {
+    // Strict per-tenant isolation across ALL stores (both specific ID and phone-owned synthetic IDs)
+    {
       const candidateExisting = db[slug] || db[cleanSlug];
       const occupiedByOther = Boolean(
         candidateExisting &&
-        candidateExisting.company?.id &&
-        candidateExisting.company.id !== incomingCompanyId
+        !sameTenantRecordServer(candidateExisting, incomingCompanyId, slug, incomingPhonesAll)
       );
       if (occupiedByOther) {
-        if (byCompId?.slug && !isRename && !isNewRegistration && (!db[byCompId.slug]?.company?.id || db[byCompId.slug].company.id === incomingCompanyId)) {
+        if (
+          byCompId?.slug &&
+          !isRename &&
+          !isNewRegistration &&
+          (!db[byCompId.slug] || sameTenantRecordServer(db[byCompId.slug], incomingCompanyId, byCompId.slug, incomingPhonesAll))
+        ) {
           slug = byCompId.slug;
           cleanSlug = cleanSlugAlphanumeric(byCompId.slug) || byCompId.cleanSlug || cleanSlug;
         } else {
-          const idTail = incomingCompanyId.replace(/[^a-z0-9]/gi, '').slice(-4) || Math.random().toString(36).slice(2, 6);
+          const phoneTail = incomingPhonesAll.find((p) => p.length >= 4)?.slice(-4) || '';
+          const idTail =
+            phoneTail ||
+            incomingCompanyId.replace(/[^a-z0-9]/gi, '').slice(-4) ||
+            Math.random().toString(36).slice(2, 6);
           let uniqueSlug = `${slug}-${idTail}`;
           let uniqueClean = `${cleanSlug}${idTail}`;
           let attempt = 1;
-          while (db[uniqueSlug]?.company?.id && db[uniqueSlug].company.id !== incomingCompanyId) {
+          while (
+            db[uniqueSlug] &&
+            !sameTenantRecordServer(db[uniqueSlug], incomingCompanyId, uniqueSlug, incomingPhonesAll)
+          ) {
             attempt += 1;
             uniqueSlug = `${slug}-${idTail}${attempt}`;
             uniqueClean = `${cleanSlug}${idTail}${attempt}`;
@@ -498,47 +759,60 @@ app.post('/api/stores/:slug', (req, res) => {
       }
     }
 
-    const productList = Array.isArray(products) ? products : [];
+    const rawIncomingProducts = Array.isArray(products) ? products : [];
+    const productList = stripForeignSeedProductsServer(rawIncomingProducts, slug);
+    const hadForeignSeedPayload = rawIncomingProducts.length > 0 && productList.length !== rawIncomingProducts.length;
     const candidateAtSlug = db[slug] || db[cleanSlug];
     const slugOwnedByOther = Boolean(
-      hasSpecificCompanyId &&
-      candidateAtSlug?.company?.id &&
-      candidateAtSlug.company.id !== incomingCompanyId
+      candidateAtSlug &&
+      !sameTenantRecordServer(candidateAtSlug, incomingCompanyId, slug, incomingPhonesAll)
     );
     const existingStore =
       (!slugOwnedByOther && candidateAtSlug ? candidateAtSlug : null) ||
-      (byCompId && (byCompId.slug === slug || isRename || setAsActive === true) ? byCompId : null);
+      (byCompId &&
+      sameTenantRecordServer(byCompId, incomingCompanyId, slug, incomingPhonesAll) &&
+      (byCompId.slug === slug || isRename || setAsActive === true)
+        ? byCompId
+        : null);
 
     const previousSlugsSet = new Set<string>(
       Array.isArray(existingStore?.previousSlugs) ? existingStore.previousSlugs : []
     );
-    if (byCompId?.slug && byCompId.slug !== slug) {
+    if (byCompId?.slug && byCompId.slug !== slug && sameTenantRecordServer(byCompId, incomingCompanyId, slug, incomingPhonesAll)) {
       previousSlugsSet.add(byCompId.slug);
     }
     const previousSlugs = Array.from(previousSlugsSet);
 
-    // Safety: If incoming products is empty, preserve existing store products unless forceClear or isNewRegistration is explicitly passed
+    const existingCleanedProducts = existingStore && Array.isArray(existingStore.products)
+      ? stripForeignSeedProductsServer(existingStore.products, slug)
+      : [];
+
+    // Safety: If incoming products is empty, preserve existing cleaned store products unless forceClear, isNewRegistration, or seed-contamination strip occurred
     const finalProducts = productList.length > 0
       ? productList
-      : ((forceClear || isNewRegistration) ? [] : (existingStore && Array.isArray(existingStore.products) ? existingStore.products : []));
+      : ((forceClear || isNewRegistration || hadForeignSeedPayload) ? [] : existingCleanedProducts);
 
     const cleanIncomingPassword = typeof companyPassword === 'string' && companyPassword.trim().length >= 4
       ? companyPassword.trim()
       : (existingStore?.accessPassword || '');
 
+    const resolvedCompanyObj = company
+      ? { ...company, ...(incomingCompanyId ? { id: incomingCompanyId } : {}), slug }
+      : (existingStore?.company || { ...(incomingCompanyId ? { id: incomingCompanyId } : {}), name: rawSlug, slug });
+
     const finalSubscriptionStatus = sanitizeSubscriptionStatus(
       subscriptionStatus,
       existingStore?.subscriptionStatus,
       slug,
-      incomingCompanyId || existingStore?.company?.id || '',
-      company?.createdAt || existingStore?.company?.createdAt
+      resolvedCompanyObj.id || incomingCompanyId || existingStore?.company?.id || '',
+      resolvedCompanyObj?.createdAt || existingStore?.company?.createdAt
     );
 
     const storeDraft = {
       slug,
       cleanSlug,
       previousSlugs,
-      company: company ? { ...company, slug } : (existingStore?.company || { name: rawSlug, slug }),
+      company: resolvedCompanyObj,
       paymentSettings: paymentSettings || (existingStore?.paymentSettings || {}),
       products: finalProducts,
       activeSeller: activeSeller || (existingStore?.activeSeller || null),
@@ -598,15 +872,19 @@ app.post('/api/stores/:slug', (req, res) => {
 
     const hasExistingLatestProducts = Boolean(db['_latest'] && Array.isArray(db['_latest'].products) && db['_latest'].products.length > 0);
     const shouldUpdateLatest =
-      (isNewRegistration && finalProducts.length === 0 && hasExistingLatestProducts)
+      isPlaceholderSlug(slug)
         ? false
         : (
-            setAsActive === true ||
-            (setAsActive !== false && (
-              finalProducts.length > 0 ||
-              !hasExistingLatestProducts ||
-              db['_latest']?.slug === slug
-            ))
+            (isNewRegistration && finalProducts.length === 0 && hasExistingLatestProducts)
+              ? false
+              : (
+                  setAsActive === true ||
+                  (setAsActive !== false && (
+                    finalProducts.length > 0 ||
+                    !hasExistingLatestProducts ||
+                    db['_latest']?.slug === slug
+                  ))
+                )
           );
     const latestAlreadyMatches =
       !shouldUpdateLatest ||
@@ -621,6 +899,7 @@ app.post('/api/stores/:slug', (req, res) => {
         unchanged: true,
         slug,
         cleanSlug,
+        companyId: storeData.company?.id,
         registeredPhones: storeData.registeredPhones,
         productCount: storeData.products.length,
         clientsNotified: 0,
@@ -637,40 +916,48 @@ app.post('/api/stores/:slug', (req, res) => {
     }
 
     // Store under company ID only if non-placeholder (never pollute db['empresa_principal'])
-    if (hasSpecificCompanyId) {
-      if (!db[incomingCompanyId] || db[incomingCompanyId].slug === slug || setAsActive === true || isRename || isNewRegistration) {
+    if (effectiveSpecificId) {
+      if (!db[incomingCompanyId] || sameTenantRecordServer(db[incomingCompanyId], incomingCompanyId, slug, mergedPhones)) {
         db[incomingCompanyId] = storeData;
       }
     }
 
-    // If renamed, keep any previous slugs belonging strictly to this same company.id updated so installed PWAs on old slugs keep syncing
-    if (hasSpecificCompanyId && previousSlugs.length > 0) {
+    // If renamed, keep any previous slugs belonging strictly to this same company/phone updated so installed PWAs on old slugs keep syncing
+    if (previousSlugs.length > 0) {
       for (const prevSlug of previousSlugs) {
         const prevClean = cleanSlugAlphanumeric(prevSlug);
-        if (prevSlug && !isPlaceholderSlug(prevSlug) && db[prevSlug]?.company?.id === incomingCompanyId) {
+        if (prevSlug && !isPlaceholderSlug(prevSlug) && db[prevSlug] && sameTenantRecordServer(db[prevSlug], incomingCompanyId, slug, mergedPhones)) {
           db[prevSlug] = storeData;
         }
-        if (prevClean && prevClean !== prevSlug && !isPlaceholderSlug(prevClean) && db[prevClean]?.company?.id === incomingCompanyId) {
+        if (prevClean && prevClean !== prevSlug && !isPlaceholderSlug(prevClean) && db[prevClean] && sameTenantRecordServer(db[prevClean], incomingCompanyId, slug, mergedPhones)) {
           db[prevClean] = storeData;
         }
       }
     }
 
-    // Keep short links belonging to this company/slug in sync so /l/:code installed apps receive real-time updates too
+    // Keep short links belonging ONLY to this exact company + phone in sync so /l/:code installed apps never receive another tenant's products
     if (db['_shortLinks'] && typeof db['_shortLinks'] === 'object') {
       for (const shortRec of Object.values(db['_shortLinks']) as any[]) {
         if (!shortRec || typeof shortRec !== 'object') continue;
         const recSlug = normalizeSlug(shortRec.slug || shortRec.storeName || '');
-        const matchesCompanyId = Boolean(hasSpecificCompanyId && shortRec.companyId && shortRec.companyId === incomingCompanyId);
+        const recPhones = collectStorePhones(shortRec);
+        const matchesPhone = recPhones.length > 0 && mergedPhones.length > 0 && phonesOverlapServer(recPhones, mergedPhones);
+        const noPhoneConflict = recPhones.length === 0 || mergedPhones.length === 0 || matchesPhone;
+        const matchesCompanyId = Boolean(
+          effectiveSpecificId &&
+          shortRec.companyId &&
+          shortRec.companyId === incomingCompanyId &&
+          noPhoneConflict
+        );
         const matchesSlug = Boolean(
-          !hasSpecificCompanyId &&
           recSlug &&
           (recSlug === slug || previousSlugs.includes(recSlug)) &&
-          (!shortRec.companyId || shortRec.companyId === incomingCompanyId)
+          sameTenantRecordServer(shortRec, incomingCompanyId, slug, mergedPhones)
         );
         if (matchesCompanyId || matchesSlug) {
           shortRec.slug = slug;
           shortRec.storeName = storeData.company?.name || shortRec.storeName;
+          shortRec.companyId = storeData.company?.id || shortRec.companyId;
           shortRec.company = storeData.company;
           shortRec.paymentSettings = storeData.paymentSettings;
           shortRec.activeSeller = storeData.activeSeller;
@@ -697,8 +984,8 @@ app.post('/api/stores/:slug', (req, res) => {
       slug,
       cleanSlug,
       previousSlugs,
-      companyId: company?.id,
-      companyName: company?.name || rawSlug,
+      companyId: storeData.company?.id,
+      companyName: storeData.company?.name || rawSlug,
       setAsActive: setAsActive === true,
       storeData: publicStoreData,
       timestamp: Date.now()
@@ -716,6 +1003,7 @@ app.post('/api/stores/:slug', (req, res) => {
       success: true, 
       slug, 
       cleanSlug, 
+      companyId: storeData.company?.id,
       productCount: storeData.products.length,
       clientsNotified: liveSyncClients.size,
       updatedAt: storeData.updatedAt
@@ -737,19 +1025,55 @@ app.get('/api/stores/:slug', (req, res) => {
     const slug = normalizeSlug(rawSlug);
     const cleanSlug = cleanSlugAlphanumeric(rawSlug);
     const reqCompanyId = typeof req.query.companyId === 'string' ? req.query.companyId.trim() : '';
-    const hasSpecificCompQuery = Boolean(reqCompanyId && !isPlaceholderSlug(reqCompanyId));
+    const reqPhone = typeof req.query.phone === 'string' ? normalizeCanonPhoneServer(req.query.phone) : '';
+    const isRootPrincipalRequest = reqCompanyId === 'empresa_principal' && slug === 'maquiagemtop';
+    const hasSpecificCompQuery = Boolean(reqCompanyId && (!isPlaceholderSlug(reqCompanyId) || isRootPrincipalRequest));
     const db = readDb();
 
-    // 0. If caller specifies exact tenant companyId, resolve ONLY that tenant first
+    const matchesRequestedPhone = (candidate: any): boolean => {
+      if (!reqPhone || reqPhone.length < 8) return true;
+      const candPhones = collectStorePhones(candidate);
+      if (candPhones.length === 0) {
+        const candId = String(candidate?.company?.id || candidate?.companyId || '').trim();
+        const candSlug = normalizeSlug(candidate?.slug || candidate?.company?.slug || candidate?.company?.name || candidate?.storeName || '');
+        return Boolean(
+          hasSpecificCompQuery &&
+          candId &&
+          candId === reqCompanyId &&
+          !isSyntheticStoreIdServer(candId, candSlug)
+        );
+      }
+      return candPhones.some((cp) => phonesMatchExactServer(cp, reqPhone));
+    };
+
+    const matchesRequestedCompany = (candidate: any): boolean => {
+      if (!candidate || typeof candidate !== 'object') return false;
+      if (!matchesRequestedPhone(candidate)) return false;
+      if (!hasSpecificCompQuery) return true;
+      const candId = String(candidate.company?.id || candidate.companyId || '').trim();
+      const candSlug = normalizeSlug(candidate.slug || candidate.company?.slug || candidate.company?.name || candidate.storeName || '');
+      if (candId && !isSyntheticStoreIdServer(candId, candSlug) && !isSyntheticStoreIdServer(reqCompanyId, slug)) {
+        return candId === reqCompanyId;
+      }
+      if (candId && candId === reqCompanyId) return true;
+      // If both share synthetic/placeholder IDs, require phone overlap when query phone was supplied
+      if (reqPhone && reqPhone.length >= 8) {
+        const candPhones = collectStorePhones(candidate);
+        return candPhones.some((cp) => phonesMatchExactServer(cp, reqPhone));
+      }
+      return candSlug === slug && !candId;
+    };
+
+    // 0. If caller specifies exact tenant companyId, resolve ONLY that exact tenant first
     if (hasSpecificCompQuery) {
       const exactById = db[reqCompanyId] && !isPlaceholderSlug(reqCompanyId) ? db[reqCompanyId] : null;
-      if (exactById && exactById.company?.id === reqCompanyId) {
+      if (exactById && exactById.company?.id === reqCompanyId && matchesRequestedPhone(exactById)) {
         return res.json(sanitizePublicStore(exactById));
       }
       const scannedById = Object.entries(db)
         .filter(([k]) => !k.startsWith('_'))
         .map(([, s]) => s)
-        .find((s: any) => s && typeof s === 'object' && s.company?.id === reqCompanyId);
+        .find((s: any) => s && typeof s === 'object' && s.company?.id === reqCompanyId && matchesRequestedPhone(s));
       if (scannedById) {
         return res.json(sanitizePublicStore(scannedById));
       }
@@ -767,12 +1091,6 @@ app.get('/api/stores/:slug', (req, res) => {
         updatedAt: null
       });
     }
-
-    const matchesRequestedCompany = (candidate: any): boolean => {
-      if (!candidate || typeof candidate !== 'object') return false;
-      if (!hasSpecificCompQuery) return true;
-      return !candidate.company?.id || candidate.company.id === reqCompanyId;
-    };
 
     // 2. Direct key match (ignore private keys starting with _)
     if (!rawSlug.startsWith('_')) {
@@ -802,23 +1120,31 @@ app.get('/api/stores/:slug', (req, res) => {
       return res.json(sanitizePublicStore(found));
     }
 
-    // 3b. Short-link lookup fallback (/l/:code -> maquiagemtop_1t22 -> maquiagemtop)
+    // 3b. Short-link lookup fallback (/l/:code -> maquiagemtop_1t22 -> maquiagemtop) — strictly verifies tenant & phone
     const shortLinks = db['_shortLinks'] || {};
     const shortRec = shortLinks[rawSlug] || shortLinks[slug];
-    if (shortRec) {
+    if (shortRec && matchesRequestedCompany(shortRec)) {
       const targetSlug = normalizeSlug(shortRec.slug || shortRec.storeName || '');
+      const shortPhones = collectStorePhones(shortRec);
+      const shortCompId = String(shortRec.companyId || shortRec.company?.id || '').trim();
+      const candById = shortCompId && !isPlaceholderSlug(shortCompId) && db[shortCompId] ? db[shortCompId] : null;
+      const candBySlug = targetSlug && !isPlaceholderSlug(targetSlug) && db[targetSlug] ? db[targetSlug] : null;
+      const candByPhone = shortRec.zap ? findStoreByPhone(db, shortRec.zap) : null;
+
       const liveStore =
-        (targetSlug && !isPlaceholderSlug(targetSlug) && db[targetSlug]) ||
-        (shortRec.companyId && !isPlaceholderSlug(shortRec.companyId) && db[shortRec.companyId]) ||
-        (shortRec.zap && findStoreByPhone(db, shortRec.zap));
+        (candById && sameTenantRecordServer(candById, shortCompId, targetSlug, shortPhones) ? candById : null) ||
+        (candBySlug && sameTenantRecordServer(candBySlug, shortCompId, targetSlug, shortPhones) ? candBySlug : null) ||
+        (candByPhone && sameTenantRecordServer(candByPhone, shortCompId, targetSlug, shortPhones) ? candByPhone : null) ||
+        null;
+
       const baseStore = liveStore || {
         slug: targetSlug || rawSlug,
         cleanSlug: cleanSlugAlphanumeric(targetSlug || rawSlug),
-        company: shortRec.company || { id: shortRec.companyId || `empresa_${targetSlug}`, name: shortRec.storeName || targetSlug },
+        company: shortRec.company || { id: shortCompId || `empresa_${targetSlug}`, name: shortRec.storeName || targetSlug },
         paymentSettings: shortRec.paymentSettings || {},
         products: Array.isArray(shortRec.products) ? shortRec.products : [],
         activeSeller: shortRec.activeSeller || null,
-        registeredPhones: collectStorePhones(shortRec),
+        registeredPhones: shortPhones,
         updatedAt: shortRec.updatedAt || new Date().toISOString()
       };
       const mergedProducts = Array.isArray(liveStore?.products)
@@ -887,17 +1213,21 @@ app.get('/api/store/latest', (_req, res) => {
   res.setHeader('Expires', '0');
   const db = readDb();
   
-  // 1. Return _latest if explicitly marked active/renamed OR if it already holds products
+  // 1. Return _latest ONLY if it is a genuine non-placeholder store
   if (
     db['_latest'] &&
     db['_latest'].company?.name &&
+    !isPlaceholderSlug(db['_latest'].slug || '') &&
+    !isPlaceholderSlug(db['_latest'].company.name) &&
     (db['_latest'].isExplicitActive || (Array.isArray(db['_latest'].products) && db['_latest'].products.length > 0))
   ) {
     return res.json(sanitizePublicStore(db['_latest']));
   }
 
-  // 2. Otherwise search for any store that has products, sorted by latest update
-  const all = Object.values(db).filter((s: any) => s && s.slug && s.slug !== '_latest');
+  // 2. Otherwise search for any non-placeholder store that has products, sorted by latest update
+  const all = Object.entries(db)
+    .filter(([k, s]: [string, any]) => !k.startsWith('_') && s && s.slug && !isPlaceholderSlug(s.slug))
+    .map(([, s]) => s);
   const withProducts = all.filter((s: any) => Array.isArray(s.products) && s.products.length > 0);
   if (withProducts.length > 0) {
     withProducts.sort((a: any, b: any) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime());
@@ -957,25 +1287,24 @@ app.get('/api/admin/stores-catalog', (_req, res) => {
   res.setHeader('Expires', '0');
   try {
     const db = readDb();
-    const byKey = new Map<string, any>();
+    const records: any[] = [];
 
-    const collectRecord = (s: any, fallbackKey: string) => {
+    const collectRecord = (s: any, fallbackKey: string, fromShortLink = false) => {
       if (!s || typeof s !== 'object') return;
-      const products = Array.isArray(s.products) ? s.products : [];
       const phones = collectStorePhones(s);
       const compName = s.company?.name || s.storeName || s.slug || fallbackKey;
       const rawSlug = s.slug || normalizeSlug(compName);
       const normS = normalizeSlug(rawSlug);
       if (!normS) return;
+      const products = stripForeignSeedProductsServer(Array.isArray(s.products) ? s.products : [], normS);
       // Ignore pure uninitialized placeholders with no products and no phones
       if (isPlaceholderSlug(normS) && isPlaceholderSlug(compName) && products.length === 0 && phones.length === 0) {
         return;
       }
 
       const compId = String(s.company?.id || s.companyId || '').trim();
-      const hasSpecificId = Boolean(compId && !isPlaceholderSlug(compId));
-      const dedupeKey = `${hasSpecificId ? compId : ''}::${normS}`;
-      const existing = byKey.get(dedupeKey);
+      const existingIdx = records.findIndex((rec) => sameTenantRecordServer(rec, compId, normS, phones));
+      const existing = existingIdx >= 0 ? records[existingIdx] : null;
       const sTime = new Date(s.updatedAt || 0).getTime();
       const eTime = existing ? new Date(existing.updatedAt || 0).getTime() : -1;
       const sCount = products.length;
@@ -988,7 +1317,24 @@ app.get('/api/admin/stores-catalog', (_req, res) => {
         (s.accessPassword && String(s.accessPassword).trim().length >= 4)
       );
 
-      if (!existing || sTime > eTime || (sTime === eTime && sCount >= eCount)) {
+      const existingProducts = Array.isArray(existing?.products) ? existing.products : [];
+      // Primary live store records take precedence over older _shortLinks snapshots; timestamps govern live updates even when products === []
+      const existingIsPrimary = Boolean(existing && !existing._fromShortLink);
+      const incomingIsPrimary = !fromShortLink;
+      const incomingWins =
+        !existing ||
+        (incomingIsPrimary && !existingIsPrimary) ||
+        (incomingIsPrimary === existingIsPrimary && (sTime > eTime || (sTime === eTime && sCount >= eCount)));
+
+      if (incomingWins) {
+        const effectiveProducts =
+          existingIsPrimary && !incomingIsPrimary
+            ? existingProducts
+            : (!existing || sTime > eTime || (incomingIsPrimary && !existingIsPrimary))
+            ? products
+            : (sCount > 0 ? products : existingProducts);
+        const effectiveCount = effectiveProducts.length;
+
         const effectiveCompany = s.company
           ? { ...s.company, id: s.company.id || compId || normS, slug: normS }
           : { id: compId || normS, name: compName, slug: normS, phone: phones[0] || '' };
@@ -1001,21 +1347,36 @@ app.get('/api/admin/stores-catalog', (_req, res) => {
           effectiveCompany.createdAt || s.updatedAt
         );
 
-        byKey.set(dedupeKey, {
+        const nextRec = {
           slug: normS,
           company: effectiveCompany,
           registeredPhones: mergedPhones,
-          paymentSettings: s.paymentSettings || existing?.paymentSettings || {},
+          paymentSettings: s.paymentSettings && Object.keys(s.paymentSettings).length > 0
+            ? s.paymentSettings
+            : (existing?.paymentSettings || {}),
           activeSeller: s.activeSeller || existing?.activeSeller || null,
-          products,
-          productsCount: sCount,
+          products: effectiveProducts,
+          productsCount: effectiveCount,
           hasPassword,
           subscriptionStatus: resolvedSub,
-          updatedAt: s.updatedAt || existing?.updatedAt || null
-        });
+          updatedAt: s.updatedAt || existing?.updatedAt || null,
+          _fromShortLink: fromShortLink
+        };
+        if (existingIdx >= 0) records[existingIdx] = nextRec;
+        else records.push(nextRec);
       } else if (existing) {
         existing.registeredPhones = mergedPhones;
         existing.hasPassword = hasPassword;
+        if (sTime === eTime && eCount === 0 && sCount > 0 && (!existingIsPrimary || incomingIsPrimary)) {
+          existing.products = products;
+          existing.productsCount = sCount;
+        }
+        if (!existing.activeSeller && s.activeSeller) {
+          existing.activeSeller = s.activeSeller;
+        }
+        if ((!existing.paymentSettings || Object.keys(existing.paymentSettings).length === 0) && s.paymentSettings) {
+          existing.paymentSettings = s.paymentSettings;
+        }
         if (!existing.subscriptionStatus && s.subscriptionStatus) {
           existing.subscriptionStatus = sanitizeSubscriptionStatus(
             s.subscriptionStatus,
@@ -1030,17 +1391,17 @@ app.get('/api/admin/stores-catalog', (_req, res) => {
 
     for (const [k, s] of Object.entries(db)) {
       if (k.startsWith('_') || !s || typeof s !== 'object') continue;
-      collectRecord(s, k);
+      collectRecord(s, k, false);
     }
 
     if (db['_shortLinks'] && typeof db['_shortLinks'] === 'object') {
       for (const [k, sl] of Object.entries(db['_shortLinks'] as Record<string, any>)) {
         if (!sl || typeof sl !== 'object') continue;
-        collectRecord(sl, k);
+        collectRecord(sl, k, true);
       }
     }
 
-    const stores = Array.from(byKey.values()).sort((a, b) => {
+    const stores = records.sort((a, b) => {
       const tDiff = new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime();
       if (tDiff !== 0) return tDiff;
       return b.productsCount - a.productsCount;
@@ -1059,24 +1420,23 @@ app.get('/api/admin/stores-search', (req, res) => {
   try {
     const rawQ = String(req.query.q || '').trim();
     const db = readDb();
-    const byKey = new Map<string, any>();
+    const records: any[] = [];
 
-    const collectAll = (s: any, fallbackKey: string) => {
+    const collectAll = (s: any, fallbackKey: string, fromShortLink = false) => {
       if (!s || typeof s !== 'object') return;
-      const products = Array.isArray(s.products) ? s.products : [];
       const phones = collectStorePhones(s);
       const compName = s.company?.name || s.storeName || s.slug || fallbackKey;
       const rawSlug = s.slug || normalizeSlug(compName);
       const normS = normalizeSlug(rawSlug);
       if (!normS) return;
+      const products = stripForeignSeedProductsServer(Array.isArray(s.products) ? s.products : [], normS);
       if (isPlaceholderSlug(normS) && isPlaceholderSlug(compName) && products.length === 0 && phones.length === 0) {
         return;
       }
 
       const compId = String(s.company?.id || s.companyId || '').trim();
-      const hasSpecificId = Boolean(compId && !isPlaceholderSlug(compId));
-      const dedupeKey = `${hasSpecificId ? compId : ''}::${normS}`;
-      const existing = byKey.get(dedupeKey);
+      const existingIdx = records.findIndex((rec) => sameTenantRecordServer(rec, compId, normS, phones));
+      const existing = existingIdx >= 0 ? records[existingIdx] : null;
       const sTime = new Date(s.updatedAt || 0).getTime();
       const eTime = existing ? new Date(existing.updatedAt || 0).getTime() : -1;
       const sCount = products.length;
@@ -1089,7 +1449,23 @@ app.get('/api/admin/stores-search', (req, res) => {
         (s.accessPassword && String(s.accessPassword).trim().length >= 4)
       );
 
-      if (!existing || sTime > eTime || (sTime === eTime && sCount >= eCount)) {
+      const existingProducts = Array.isArray(existing?.products) ? existing.products : [];
+      const existingIsPrimary = Boolean(existing && !existing._fromShortLink);
+      const incomingIsPrimary = !fromShortLink;
+      const incomingWins =
+        !existing ||
+        (incomingIsPrimary && !existingIsPrimary) ||
+        (incomingIsPrimary === existingIsPrimary && (sTime > eTime || (sTime === eTime && sCount >= eCount)));
+
+      if (incomingWins) {
+        const effectiveProducts =
+          existingIsPrimary && !incomingIsPrimary
+            ? existingProducts
+            : (!existing || sTime > eTime || (incomingIsPrimary && !existingIsPrimary))
+            ? products
+            : (sCount > 0 ? products : existingProducts);
+        const effectiveCount = effectiveProducts.length;
+
         const effectiveCompany = s.company
           ? { ...s.company, id: s.company.id || compId || normS, slug: normS }
           : { id: compId || normS, name: compName, slug: normS, phone: phones[0] || '' };
@@ -1102,21 +1478,36 @@ app.get('/api/admin/stores-search', (req, res) => {
           effectiveCompany.createdAt || s.updatedAt
         );
 
-        byKey.set(dedupeKey, {
+        const nextRec = {
           slug: normS,
           company: effectiveCompany,
           registeredPhones: mergedPhones,
-          paymentSettings: s.paymentSettings || existing?.paymentSettings || {},
+          paymentSettings: s.paymentSettings && Object.keys(s.paymentSettings).length > 0
+            ? s.paymentSettings
+            : (existing?.paymentSettings || {}),
           activeSeller: s.activeSeller || existing?.activeSeller || null,
-          products,
-          productsCount: sCount,
+          products: effectiveProducts,
+          productsCount: effectiveCount,
           hasPassword,
           subscriptionStatus: resolvedSub,
-          updatedAt: s.updatedAt || existing?.updatedAt || null
-        });
+          updatedAt: s.updatedAt || existing?.updatedAt || null,
+          _fromShortLink: fromShortLink
+        };
+        if (existingIdx >= 0) records[existingIdx] = nextRec;
+        else records.push(nextRec);
       } else if (existing) {
         existing.registeredPhones = mergedPhones;
         existing.hasPassword = hasPassword;
+        if (sTime === eTime && eCount === 0 && sCount > 0 && (!existingIsPrimary || incomingIsPrimary)) {
+          existing.products = products;
+          existing.productsCount = sCount;
+        }
+        if (!existing.activeSeller && s.activeSeller) {
+          existing.activeSeller = s.activeSeller;
+        }
+        if ((!existing.paymentSettings || Object.keys(existing.paymentSettings).length === 0) && s.paymentSettings) {
+          existing.paymentSettings = s.paymentSettings;
+        }
         if (!existing.subscriptionStatus && s.subscriptionStatus) {
           existing.subscriptionStatus = sanitizeSubscriptionStatus(
             s.subscriptionStatus,
@@ -1131,16 +1522,16 @@ app.get('/api/admin/stores-search', (req, res) => {
 
     for (const [k, s] of Object.entries(db)) {
       if (k.startsWith('_') || !s || typeof s !== 'object') continue;
-      collectAll(s, k);
+      collectAll(s, k, false);
     }
     if (db['_shortLinks'] && typeof db['_shortLinks'] === 'object') {
       for (const [k, sl] of Object.entries(db['_shortLinks'] as Record<string, any>)) {
         if (!sl || typeof sl !== 'object') continue;
-        collectAll(sl, k);
+        collectAll(sl, k, true);
       }
     }
 
-    const allStores = Array.from(byKey.values());
+    const allStores = records;
     const serverExtendedList: any[] = Array.isArray(db['_extendedTrialClients'])
       ? db['_extendedTrialClients']
       : [];
@@ -1535,32 +1926,50 @@ app.post('/api/shorten', async (req, res) => {
     if (!db['_shortLinks'] || typeof db['_shortLinks'] !== 'object') {
       db['_shortLinks'] = {};
     }
+    const shortPhones = collectStorePhones({ company, paymentSettings, activeSeller, zap: resolvedZap });
     let effectiveUrlSlug = urlSlug;
-    const hasSpecificResolvedId = Boolean(resolvedCompanyId && !isPlaceholderSlug(resolvedCompanyId));
-    const byCompId = hasSpecificResolvedId && db[resolvedCompanyId] ? db[resolvedCompanyId] : null;
+    let effectiveCompanyId = resolvedCompanyId;
+    if (
+      (!effectiveCompanyId || effectiveCompanyId === 'empresa_principal') &&
+      !isPlaceholderSlug(effectiveUrlSlug) &&
+      effectiveUrlSlug !== 'maquiagemtop'
+    ) {
+      const nonAdminPhone = shortPhones.find((p) => !p.endsWith('993192405'));
+      if (nonAdminPhone) {
+        effectiveCompanyId = `empresa_${effectiveUrlSlug.replace(/-/g, '_')}_${nonAdminPhone.slice(-4)}`;
+      }
+    }
+    const hasSpecificResolvedId = Boolean(effectiveCompanyId && !isPlaceholderSlug(effectiveCompanyId));
+    const byCompId = hasSpecificResolvedId && db[effectiveCompanyId] ? db[effectiveCompanyId] : null;
     const candidateAtSlug = (!isPlaceholderSlug(urlSlug) && ((urlSlug && db[urlSlug]) || (cleanSlug && db[cleanSlugAlphanumeric(urlSlug)]))) || null;
     if (
-      hasSpecificResolvedId &&
-      candidateAtSlug?.company?.id &&
-      candidateAtSlug.company.id !== resolvedCompanyId
+      candidateAtSlug &&
+      !sameTenantRecordServer(candidateAtSlug, effectiveCompanyId, urlSlug, shortPhones)
     ) {
-      if (byCompId?.slug && (!db[byCompId.slug]?.company?.id || db[byCompId.slug].company.id === resolvedCompanyId)) {
+      if (byCompId?.slug && (!db[byCompId.slug] || sameTenantRecordServer(db[byCompId.slug], effectiveCompanyId, byCompId.slug, shortPhones))) {
         effectiveUrlSlug = byCompId.slug;
       } else {
-        const idTail = resolvedCompanyId.replace(/[^a-z0-9]/gi, '').slice(-4) || urlHash;
+        const phoneTail = shortPhones.find((p) => p.length >= 4)?.slice(-4) || '';
+        const idTail = phoneTail || effectiveCompanyId.replace(/[^a-z0-9]/gi, '').slice(-4) || urlHash;
         effectiveUrlSlug = `${urlSlug}-${idTail}`;
       }
     }
 
-    const existingStore =
+    const rawCandidateStore =
       (!isPlaceholderSlug(effectiveUrlSlug) && db[effectiveUrlSlug]) ||
       (byCompId && byCompId.slug === effectiveUrlSlug ? byCompId : null) ||
       null;
+    const existingStore =
+      rawCandidateStore && sameTenantRecordServer(rawCandidateStore, effectiveCompanyId, effectiveUrlSlug, shortPhones)
+        ? rawCandidateStore
+        : null;
     const finalRecordProducts = resolvedProducts.length > 0
       ? resolvedProducts
       : (Array.isArray(existingStore?.products) ? existingStore.products : []);
 
-    const recordCompany = company || existingStore?.company || { id: resolvedCompanyId || `empresa_${effectiveUrlSlug}`, name: resolvedStoreName || effectiveUrlSlug, phone: resolvedZap };
+    const recordCompany = company
+      ? { ...company, ...(effectiveCompanyId ? { id: effectiveCompanyId } : {}) }
+      : (existingStore?.company || { id: effectiveCompanyId || `empresa_${effectiveUrlSlug}`, name: resolvedStoreName || effectiveUrlSlug, phone: resolvedZap });
     const recordSettings = paymentSettings || existingStore?.paymentSettings || { merchantWhatsapp: resolvedZap, pixKey: resolvedPix, receivingBank: resolvedBanco };
     const recordSeller = activeSeller || existingStore?.activeSeller || null;
     const nowIso = new Date().toISOString();
@@ -1569,7 +1978,7 @@ app.post('/api/shorten', async (req, res) => {
       req.body?.subscriptionStatus,
       existingStore?.subscriptionStatus,
       effectiveUrlSlug || 'loja',
-      resolvedCompanyId || existingStore?.company?.id || '',
+      effectiveCompanyId || existingStore?.company?.id || '',
       recordCompany?.createdAt || existingStore?.company?.createdAt
     );
 
@@ -1577,7 +1986,7 @@ app.post('/api/shorten', async (req, res) => {
       code: shortCode,
       slug: effectiveUrlSlug || 'loja',
       storeName: resolvedStoreName || effectiveUrlSlug || 'Loja',
-      companyId: resolvedCompanyId || existingStore?.company?.id || '',
+      companyId: effectiveCompanyId || existingStore?.company?.id || '',
       zap: resolvedZap,
       pix: resolvedPix,
       banco: resolvedBanco,
@@ -1591,9 +2000,12 @@ app.post('/api/shorten', async (req, res) => {
 
     // ALSO keep db[effectiveUrlSlug] up to date without ever clobbering accessPassword, previousSlugs, or another tenant
     if (effectiveUrlSlug && !isPlaceholderSlug(effectiveUrlSlug) && (finalRecordProducts.length > 0 || !existingStore)) {
-      const effectiveClean = cleanSlugAlphanumeric(effectiveUrlSlug);
-      const slugFreeOrOwned = !db[effectiveUrlSlug]?.company?.id || !hasSpecificResolvedId || db[effectiveUrlSlug].company.id === resolvedCompanyId;
+      const candidateForSlug = db[effectiveUrlSlug];
+      const slugFreeOrOwned =
+        !candidateForSlug ||
+        sameTenantRecordServer(candidateForSlug, effectiveCompanyId, effectiveUrlSlug, shortPhones);
       if (slugFreeOrOwned) {
+        const effectiveClean = cleanSlugAlphanumeric(effectiveUrlSlug);
         const storeDraft = {
           slug: effectiveUrlSlug,
           cleanSlug: effectiveClean,
@@ -1614,8 +2026,8 @@ app.post('/api/shorten', async (req, res) => {
         if (upsertedStore.cleanSlug && upsertedStore.cleanSlug !== effectiveUrlSlug && !isPlaceholderSlug(upsertedStore.cleanSlug)) {
           db[upsertedStore.cleanSlug] = upsertedStore;
         }
-        if (hasSpecificResolvedId && (!db[resolvedCompanyId] || db[resolvedCompanyId].slug === effectiveUrlSlug)) {
-          db[resolvedCompanyId] = upsertedStore;
+        if (hasSpecificResolvedId && (!db[effectiveCompanyId] || sameTenantRecordServer(db[effectiveCompanyId], effectiveCompanyId, effectiveUrlSlug, mergedPhones))) {
+          db[effectiveCompanyId] = upsertedStore;
         }
         if (!db['_phoneIndex'] || typeof db['_phoneIndex'] !== 'object') {
           db['_phoneIndex'] = {};

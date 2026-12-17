@@ -230,139 +230,7 @@
       ],
       "activeSellerId": "vendedor_principal"
     },
-    "products": [
-      {
-        "id": "prod-gloss-01",
-        "name": "Gloss",
-        "sku": "PROD-GLOSS",
-        "barcode": "789100000001",
-        "category": "Maquiagem",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 5,
-        "salePrice": 10,
-        "currentStock": 50,
-        "minStock": 5,
-        "maxStock": 500,
-        "location": "Prateleira A-01",
-        "description": "Gloss labial brilhante de alta fixação",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-colher-sopa-01",
-        "name": "Colher de sopa",
-        "sku": "PROD-COLHER-SOPA-1",
-        "barcode": "789100000002",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira B-01",
-        "description": "Colher de sopa descartável resistente",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-colher-sopa-02",
-        "name": "Colher de sopa",
-        "sku": "PROD-COLHER-SOPA-2",
-        "barcode": "789100000003",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira B-02",
-        "description": "Colher de sopa reforçada",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-colher-sopa-03",
-        "name": "Colher de sopa",
-        "sku": "PROD-COLHER-SOPA-3",
-        "barcode": "789100000004",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira B-03",
-        "description": "Colher de sopa descartável",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-colher-01",
-        "name": "Colher",
-        "sku": "PROD-COLHER-1",
-        "barcode": "789100000005",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira C-01",
-        "description": "Colher prática e reforçada",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-colher-02",
-        "name": "Colher",
-        "sku": "PROD-COLHER-2",
-        "barcode": "789100000006",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira C-02",
-        "description": "Colher descartável branca",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-prato-01",
-        "name": "Prato",
-        "sku": "PROD-PRATO-1",
-        "barcode": "789100000007",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira D-01",
-        "description": "Prato descartável resistente",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      }
-    ],
+    "products": [],
     "activeSeller": {
       "id": "vendedor_principal",
       "name": "Atendente",
@@ -377,7 +245,7 @@
     "registeredPhones": [
       "11999999999"
     ],
-    "updatedAt": "2026-11-25T18:39:23.103Z"
+    "updatedAt": "2026-11-19T11:19:51.006Z"
   },
   "lojadaana": {
     "slug": "loja-da-ana",
@@ -419,139 +287,7 @@
       ],
       "activeSellerId": "vendedor_principal"
     },
-    "products": [
-      {
-        "id": "prod-gloss-01",
-        "name": "Gloss",
-        "sku": "PROD-GLOSS",
-        "barcode": "789100000001",
-        "category": "Maquiagem",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 5,
-        "salePrice": 10,
-        "currentStock": 50,
-        "minStock": 5,
-        "maxStock": 500,
-        "location": "Prateleira A-01",
-        "description": "Gloss labial brilhante de alta fixação",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-colher-sopa-01",
-        "name": "Colher de sopa",
-        "sku": "PROD-COLHER-SOPA-1",
-        "barcode": "789100000002",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira B-01",
-        "description": "Colher de sopa descartável resistente",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-colher-sopa-02",
-        "name": "Colher de sopa",
-        "sku": "PROD-COLHER-SOPA-2",
-        "barcode": "789100000003",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira B-02",
-        "description": "Colher de sopa reforçada",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-colher-sopa-03",
-        "name": "Colher de sopa",
-        "sku": "PROD-COLHER-SOPA-3",
-        "barcode": "789100000004",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira B-03",
-        "description": "Colher de sopa descartável",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-colher-01",
-        "name": "Colher",
-        "sku": "PROD-COLHER-1",
-        "barcode": "789100000005",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira C-01",
-        "description": "Colher prática e reforçada",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-colher-02",
-        "name": "Colher",
-        "sku": "PROD-COLHER-2",
-        "barcode": "789100000006",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira C-02",
-        "description": "Colher descartável branca",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-prato-01",
-        "name": "Prato",
-        "sku": "PROD-PRATO-1",
-        "barcode": "789100000007",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira D-01",
-        "description": "Prato descartável resistente",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      }
-    ],
+    "products": [],
     "activeSeller": {
       "id": "vendedor_principal",
       "name": "Atendente",
@@ -566,13 +302,15 @@
     "registeredPhones": [
       "11999999999"
     ],
-    "updatedAt": "2026-11-25T18:39:23.103Z"
+    "updatedAt": "2026-11-19T11:19:51.006Z"
   },
   "_phoneIndex": {
     "11999999999": "loja-da-ana",
     "5511999999999": "loja-da-ana",
     "91993192405": "maquiagemtop",
-    "5591993192405": "maquiagemtop"
+    "5591993192405": "maquiagemtop",
+    "91992187224": "kellstore",
+    "5591992187224": "kellstore"
   },
   "empresa_loja_da_ana": {
     "slug": "loja-da-ana",
@@ -614,139 +352,7 @@
       ],
       "activeSellerId": "vendedor_principal"
     },
-    "products": [
-      {
-        "id": "prod-gloss-01",
-        "name": "Gloss",
-        "sku": "PROD-GLOSS",
-        "barcode": "789100000001",
-        "category": "Maquiagem",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 5,
-        "salePrice": 10,
-        "currentStock": 50,
-        "minStock": 5,
-        "maxStock": 500,
-        "location": "Prateleira A-01",
-        "description": "Gloss labial brilhante de alta fixação",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-colher-sopa-01",
-        "name": "Colher de sopa",
-        "sku": "PROD-COLHER-SOPA-1",
-        "barcode": "789100000002",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira B-01",
-        "description": "Colher de sopa descartável resistente",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-colher-sopa-02",
-        "name": "Colher de sopa",
-        "sku": "PROD-COLHER-SOPA-2",
-        "barcode": "789100000003",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira B-02",
-        "description": "Colher de sopa reforçada",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-colher-sopa-03",
-        "name": "Colher de sopa",
-        "sku": "PROD-COLHER-SOPA-3",
-        "barcode": "789100000004",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira B-03",
-        "description": "Colher de sopa descartável",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-colher-01",
-        "name": "Colher",
-        "sku": "PROD-COLHER-1",
-        "barcode": "789100000005",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira C-01",
-        "description": "Colher prática e reforçada",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-colher-02",
-        "name": "Colher",
-        "sku": "PROD-COLHER-2",
-        "barcode": "789100000006",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira C-02",
-        "description": "Colher descartável branca",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      },
-      {
-        "id": "prod-prato-01",
-        "name": "Prato",
-        "sku": "PROD-PRATO-1",
-        "barcode": "789100000007",
-        "category": "Descartáveis",
-        "unit": "UN",
-        "itemsPerUnit": 1,
-        "costPrice": 4.5,
-        "salePrice": 10,
-        "wholesalePrice": 8.5,
-        "wholesaleMinQty": 5,
-        "currentStock": 50,
-        "minStock": 10,
-        "maxStock": 500,
-        "location": "Prateleira D-01",
-        "description": "Prato descartável resistente",
-        "updatedAt": "2026-11-10T12:00:00.000Z"
-      }
-    ],
+    "products": [],
     "activeSeller": {
       "id": "vendedor_principal",
       "name": "Atendente",
@@ -761,22 +367,22 @@
     "registeredPhones": [
       "11999999999"
     ],
-    "updatedAt": "2026-11-25T18:39:23.103Z"
+    "updatedAt": "2026-11-19T11:19:51.006Z"
   },
   "_latest": {
-    "slug": "minha-loja",
-    "cleanSlug": "minhaloja",
+    "slug": "maquiagemtop",
+    "cleanSlug": "maquiagemtop",
     "previousSlugs": [],
     "company": {
       "id": "empresa_principal",
-      "name": "Minha Loja",
-      "slug": "minha-loja",
-      "ownerName": "Lojista",
-      "phone": "",
+      "name": "maquiagemtop",
+      "slug": "maquiagemtop",
+      "ownerName": "Marcia",
+      "phone": "5591993192405",
       "email": "",
       "category": "Comércio & Serviços",
       "logoEmoji": "🏪",
-      "createdAt": "2026-12-02T18:05:34.068Z"
+      "createdAt": "2026-10-08T08:41:03.465Z"
     },
     "paymentSettings": {
       "pixKey": "12.345.678/0001-90",
@@ -951,17 +557,184 @@
     "registeredPhones": [
       "91993192405"
     ],
-    "subscriptionStatus": {
-      "isSubscribed": true,
-      "trialStartDate": "2026-01-01T00:00:00.000Z",
-      "trialDurationDays": 9999,
-      "subscriptionExpiresAt": "2099-12-31T23:59:59.000Z",
-      "planName": "Plano Pro Vitalício (Isento de Cobrança)",
-      "activatedAt": "2026-12-02T18:05:33.818Z",
-      "lastPaymentRef": "MASTER-ADMIN-MARCIA",
-      "isTestBlockMode": false
-    },
     "isExplicitActive": true,
-    "updatedAt": "2026-12-02T18:05:34.935Z"
+    "updatedAt": "2026-11-27T17:19:18.180Z"
+  },
+  "_shortLinks": {
+    "kellstore_1jyq": {
+      "code": "kellstore_1jyq",
+      "slug": "kellstore",
+      "storeName": "kellstore",
+      "companyId": "empresa_empresa-1796394781430-ffgy",
+      "zap": "91992187224",
+      "pix": "",
+      "banco": "NUBANK",
+      "company": {
+        "id": "empresa_empresa-1796394781430-ffgy",
+        "name": "kellstore",
+        "slug": "kellstore",
+        "ownerName": "Lojista",
+        "phone": "5591992187224",
+        "category": "Comércio em Geral",
+        "logoEmoji": "🏪",
+        "createdAt": "2026-12-04T20:13:21.381Z"
+      },
+      "paymentSettings": {
+        "merchantName": "kellstore",
+        "merchantWhatsapp": "5591992187224",
+        "pixKey": "",
+        "pixKeyType": "PHONE",
+        "receivingBank": "NUBANK",
+        "merchantCity": "Barcarena PA",
+        "sellers": [
+          {
+            "receivingBank": "NUBANK",
+            "name": "Atendente",
+            "whatsapp": "5591992187224",
+            "merchantName": "kellstore",
+            "pixKey": "",
+            "pixKeyType": "PHONE",
+            "id": "vendedor_principal",
+            "isDefault": true,
+            "merchantCity": "Barcarena PA"
+          }
+        ]
+      },
+      "activeSeller": {
+        "name": "Atendente",
+        "merchantCity": "Barcarena PA",
+        "receivingBank": "NUBANK",
+        "whatsapp": "5591992187224",
+        "id": "vendedor_principal",
+        "pixKey": "",
+        "merchantName": "kellstore",
+        "pixKeyType": "PHONE",
+        "isDefault": true
+      },
+      "products": [],
+      "subscriptionStatus": {
+        "isSubscribed": false,
+        "trialStartDate": "2026-12-04T20:13:21.381Z",
+        "trialDurationDays": 2,
+        "planName": "Plano Pro (2 Dias Grátis de Teste)"
+      },
+      "updatedAt": "2026-12-04T20:13:21.381Z"
+    }
+  },
+  "kellstore": {
+    "slug": "kellstore",
+    "cleanSlug": "kellstore",
+    "previousSlugs": [],
+    "company": {
+      "id": "empresa_empresa-1796394781430-ffgy",
+      "name": "kellstore",
+      "slug": "kellstore",
+      "ownerName": "Lojista",
+      "phone": "5591992187224",
+      "category": "Comércio em Geral",
+      "logoEmoji": "🏪",
+      "createdAt": "2026-12-04T20:13:21.381Z"
+    },
+    "paymentSettings": {
+      "merchantName": "kellstore",
+      "merchantWhatsapp": "5591992187224",
+      "pixKey": "",
+      "pixKeyType": "PHONE",
+      "receivingBank": "NUBANK",
+      "merchantCity": "Barcarena PA",
+      "sellers": [
+        {
+          "receivingBank": "NUBANK",
+          "name": "Atendente",
+          "whatsapp": "5591992187224",
+          "merchantName": "kellstore",
+          "pixKey": "",
+          "pixKeyType": "PHONE",
+          "id": "vendedor_principal",
+          "isDefault": true,
+          "merchantCity": "Barcarena PA"
+        }
+      ]
+    },
+    "products": [],
+    "activeSeller": {
+      "name": "Atendente",
+      "merchantCity": "Barcarena PA",
+      "receivingBank": "NUBANK",
+      "whatsapp": "5591992187224",
+      "id": "vendedor_principal",
+      "pixKey": "",
+      "merchantName": "kellstore",
+      "pixKeyType": "PHONE",
+      "isDefault": true
+    },
+    "registeredPhones": [
+      "91992187224"
+    ],
+    "subscriptionStatus": {
+      "isSubscribed": false,
+      "trialStartDate": "2026-12-04T20:13:21.381Z",
+      "trialDurationDays": 2,
+      "planName": "Plano Pro (2 Dias Grátis de Teste)"
+    },
+    "updatedAt": "2026-12-04T20:13:21.381Z"
+  },
+  "empresa_empresa-1796394781430-ffgy": {
+    "slug": "kellstore",
+    "cleanSlug": "kellstore",
+    "previousSlugs": [],
+    "company": {
+      "id": "empresa_empresa-1796394781430-ffgy",
+      "name": "kellstore",
+      "slug": "kellstore",
+      "ownerName": "Lojista",
+      "phone": "5591992187224",
+      "category": "Comércio em Geral",
+      "logoEmoji": "🏪",
+      "createdAt": "2026-12-04T20:13:21.381Z"
+    },
+    "paymentSettings": {
+      "merchantName": "kellstore",
+      "merchantWhatsapp": "5591992187224",
+      "pixKey": "",
+      "pixKeyType": "PHONE",
+      "receivingBank": "NUBANK",
+      "merchantCity": "Barcarena PA",
+      "sellers": [
+        {
+          "receivingBank": "NUBANK",
+          "name": "Atendente",
+          "whatsapp": "5591992187224",
+          "merchantName": "kellstore",
+          "pixKey": "",
+          "pixKeyType": "PHONE",
+          "id": "vendedor_principal",
+          "isDefault": true,
+          "merchantCity": "Barcarena PA"
+        }
+      ]
+    },
+    "products": [],
+    "activeSeller": {
+      "name": "Atendente",
+      "merchantCity": "Barcarena PA",
+      "receivingBank": "NUBANK",
+      "whatsapp": "5591992187224",
+      "id": "vendedor_principal",
+      "pixKey": "",
+      "merchantName": "kellstore",
+      "pixKeyType": "PHONE",
+      "isDefault": true
+    },
+    "registeredPhones": [
+      "91992187224"
+    ],
+    "subscriptionStatus": {
+      "isSubscribed": false,
+      "trialStartDate": "2026-12-04T20:13:21.381Z",
+      "trialDurationDays": 2,
+      "planName": "Plano Pro (2 Dias Grátis de Teste)"
+    },
+    "updatedAt": "2026-12-04T20:13:21.381Z"
   }
 }

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { CompanyAccount, PaymentSettings, Product, SellerProfile } from '../../types';
 import { useApp } from '../../context/AppContext';
-import { 
+import {
   copyTextToClipboard, 
   buildStoreShareUrl, 
   buildStoreCleanUrl, 
@@ -9,7 +9,8 @@ import {
   shortenUrl,
   syncStoreToServer,
   collectCompanyPhones,
-  normalizePhoneDigits
+  normalizePhoneDigits,
+  phonesMatch
 } from '../../utils/shareHelper';
 import { 
   X, 
@@ -125,31 +126,87 @@ export const ShareCompanyModal: React.FC<ShareCompanyModalProps> = ({
       .trim();
     if (!rawSlug) return;
 
+    const phoneCand = normalizePhoneDigits(
+      effectiveCompany.phone ||
+      paymentSettings?.merchantWhatsapp ||
+      globalSettings?.merchantWhatsapp ||
+      activeSeller?.whatsapp
+    );
+    const effectiveSlugNorm = (effectiveCompany.slug || effectiveCompany.name || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '')
+      .trim();
+
     const applyServerData = (data: any) => {
-      if (data && !data.isPlaceholder && Array.isArray(data.products) && data.products.length > 0) {
-        setServerStoreCache(prev => ({
-          ...prev,
-          [effectiveCompany.id]: {
-            products: data.products,
-            paymentSettings: data.paymentSettings
-          }
-        }));
-        return true;
+      if (!data || data.isPlaceholder || !Array.isArray(data.products) || data.products.length === 0) {
+        return false;
       }
-      return false;
+      const dataCompId = String(data.company?.id || data.companyId || '').trim();
+      const dataSlugNorm = String(data.slug || data.company?.slug || data.company?.name || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9]/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-|-$/g, '')
+        .trim();
+      const dataPhones: string[] = [
+        ...(Array.isArray(data.registeredPhones) ? data.registeredPhones : []),
+        data.company?.phone || '',
+        data.paymentSettings?.merchantWhatsapp || '',
+        data.activeSeller?.whatsapp || ''
+      ]
+        .map((p) => normalizePhoneDigits(p))
+        .filter((d) => d.length >= 8);
+
+      if (phoneCand.length >= 8 && dataPhones.length > 0 && !dataPhones.some((dp) => phonesMatch(dp, phoneCand))) {
+        return false;
+      }
+      if (effectiveCompany.id === 'empresa_principal' && effectiveSlugNorm && dataSlugNorm && dataSlugNorm !== effectiveSlugNorm) {
+        return false;
+      }
+      if (effectiveCompany.id && effectiveCompany.id !== 'empresa_principal' && dataCompId && dataCompId !== effectiveCompany.id) {
+        // Allow synthetic IDs only if phones overlap cleanly
+        if (!(phoneCand.length >= 8 && dataPhones.some((dp) => phonesMatch(dp, phoneCand)))) {
+          return false;
+        }
+      }
+
+      setServerStoreCache(prev => ({
+        ...prev,
+        [effectiveCompany.id]: {
+          products: data.products,
+          paymentSettings: data.paymentSettings
+        }
+      }));
+      return true;
     };
 
-    fetch(`/api/stores/${encodeURIComponent(rawSlug)}?t=${Date.now()}`, { cache: 'no-store' })
+    const queryParts = [`companyId=${encodeURIComponent(effectiveCompany.id)}`, `t=${Date.now()}`];
+    if (phoneCand.length >= 8) {
+      queryParts.push(`phone=${encodeURIComponent(phoneCand)}`);
+    }
+
+    fetch(`/api/stores/${encodeURIComponent(rawSlug)}?${queryParts.join('&')}`, { cache: 'no-store' })
       .then(r => (r.ok ? r.json() : null))
       .then(async (data) => {
         if (applyServerData(data)) return;
-        const phoneCand = normalizePhoneDigits(effectiveCompany.phone || effectiveSettings?.merchantWhatsapp || effectiveSeller?.whatsapp);
         if (phoneCand.length >= 8) {
           try {
             const pRes = await fetch(`/api/stores/by-phone/${encodeURIComponent(phoneCand)}?t=${Date.now()}`, { cache: 'no-store' });
             if (pRes.ok) {
               const pData = await pRes.json();
-              applyServerData(pData);
+              if (Array.isArray(pData?.matchingStores) && pData.matchingStores.length > 0) {
+                for (const ms of pData.matchingStores) {
+                  if (applyServerData(ms)) break;
+                }
+              } else {
+                applyServerData(pData);
+              }
             }
           } catch {}
         }
@@ -159,6 +216,14 @@ export const ShareCompanyModal: React.FC<ShareCompanyModalProps> = ({
 
   // Dynamically resolve products and payment settings for the target company
   const effectiveProducts = useMemo(() => {
+    const normSlug = (effectiveCompany?.slug || effectiveCompany?.name || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '')
+      .trim();
     try {
       if (effectiveCompany?.id) {
         // 1. If effectiveCompany is the current active company and memory has products, return freshest memory state
@@ -174,8 +239,8 @@ export const ShareCompanyModal: React.FC<ShareCompanyModalProps> = ({
           if (Array.isArray(parsed) && parsed.length > 0) return parsed;
         }
 
-        // 3. If default company, check root products storage
-        if (effectiveCompany.id === 'empresa_principal') {
+        // 3. If root maquiagemtop default company, check root products storage
+        if (effectiveCompany.id === 'empresa_principal' && normSlug === 'maquiagemtop') {
           const rootSaved = localStorage.getItem('descart_clean_products_v1');
           if (rootSaved) {
             const parsed = JSON.parse(rootSaved);
@@ -202,12 +267,8 @@ export const ShareCompanyModal: React.FC<ShareCompanyModalProps> = ({
       return products || [];
     }
 
-    if (companies.length <= 1 && products && products.length > 0) {
-      return products;
-    }
-
     return [];
-  }, [isOpen, products, effectiveCompany?.id, currentCompany?.id, companies.length, serverStoreCache]);
+  }, [isOpen, products, effectiveCompany?.id, effectiveCompany?.slug, effectiveCompany?.name, currentCompany?.id, serverStoreCache]);
 
   const effectiveSettings = useMemo(() => {
     const serverPatch = effectiveCompany?.id ? serverStoreCache[effectiveCompany.id]?.paymentSettings : undefined;

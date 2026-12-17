@@ -1,4 +1,4 @@
-export const CLIENT_APP_VERSION = '88';
+export const CLIENT_APP_VERSION = '92';
 export const CLIENT_CACHE_NAME = `appvendas-pwa-v${CLIENT_APP_VERSION}`;
 
 export const isVersionNewer = (
