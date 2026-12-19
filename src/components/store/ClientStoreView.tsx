@@ -1173,6 +1173,10 @@ export const ClientStoreView: React.FC = () => {
                   </div>
                 )}
 
+                <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-xl text-xs text-indigo-900 font-medium text-center leading-relaxed">
+                  Qualquer dúvida, entrar em contato com o administrador pelo Instagram.
+                </div>
+
                 <button
                   type="submit"
                   className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-700 active:scale-98 text-white rounded-2xl font-black text-xs uppercase tracking-wider shadow-lg shadow-emerald-600/30 transition-all flex items-center justify-center gap-2 cursor-pointer"
