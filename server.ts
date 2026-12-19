@@ -658,6 +658,183 @@ app.post('/api/stores/:slug/verify-password', (req, res) => {
   }
 });
 
+// Lightweight in-memory rate limiter for password reset attempts (max 10 failures per 15 min per IP+store)
+const resetPasswordAttempts = new Map<string, { count: number; resetAt: number }>();
+const RESET_MAX_ATTEMPTS = 10;
+const RESET_WINDOW_MS = 15 * 60 * 1000;
+
+// API: Forgot password - verify registered store phone number and set a new accessPassword (NEVER exposes stored password)
+app.post('/api/stores/:slug/reset-password', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  try {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return res.status(400).json({ ok: false, error: 'Dados inválidos.' });
+    }
+
+    const rawSlug = decodeURIComponent(String(req.params.slug || '')).trim().slice(0, 120);
+    const reqPhoneRaw = String(req.body.phone || '').trim();
+    const reqCompanyId = String(req.body.companyId || '').trim();
+    const cleanNewPassword = String(req.body.newPassword || '').trim();
+
+    const reqPhoneCanon = normalizeCanonPhoneServer(reqPhoneRaw);
+    if (reqPhoneCanon.length < 8) {
+      return res.status(400).json({ ok: false, error: 'Digite um número de celular válido com DDD.' });
+    }
+
+    if (cleanNewPassword.length < 4 || cleanNewPassword.length > 120) {
+      return res.status(400).json({ ok: false, error: 'A nova senha deve ter entre 4 e 120 caracteres.' });
+    }
+
+    const clientIp = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown')
+      .split(',')[0]
+      .trim()
+      .slice(0, 64);
+    const slug = normalizeSlug(rawSlug);
+    const cleanSlug = cleanSlugAlphanumeric(rawSlug);
+    const rateKey = `${clientIp}::${reqCompanyId || slug || rawSlug}`;
+    const now = Date.now();
+    const existingLimit = resetPasswordAttempts.get(rateKey);
+    if (existingLimit && existingLimit.resetAt > now && existingLimit.count >= RESET_MAX_ATTEMPTS) {
+      return res.status(429).json({
+        ok: false,
+        error: 'Muitas tentativas incorretas. Aguarde alguns minutos e tente novamente.'
+      });
+    }
+
+    const db = readDb();
+    let targetKey: string | null = null;
+    let store: any = null;
+
+    if (reqCompanyId && !isPlaceholderSlug(reqCompanyId)) {
+      if (!reqCompanyId.startsWith('_') && db[reqCompanyId] && typeof db[reqCompanyId] === 'object') {
+        targetKey = reqCompanyId;
+        store = db[reqCompanyId];
+      } else {
+        const matchEntry = Object.entries(db).find(
+          ([k, s]: [string, any]) =>
+            !k.startsWith('_') && s && typeof s === 'object' && s.company?.id === reqCompanyId
+        );
+        if (matchEntry) {
+          targetKey = matchEntry[0];
+          store = matchEntry[1];
+        }
+      }
+    }
+
+    if (!store) {
+      const directKey =
+        (!rawSlug.startsWith('_') && db[slug] && slug) ||
+        (!rawSlug.startsWith('_') && db[cleanSlug] && cleanSlug) ||
+        (!rawSlug.startsWith('_') && db[rawSlug] && rawSlug) ||
+        null;
+      if (directKey && typeof db[directKey] === 'object') {
+        targetKey = directKey;
+        store = db[directKey];
+      } else {
+        const matchEntry = Object.entries(db).find(([k, s]: [string, any]) => {
+          if (k.startsWith('_') || !s || typeof s !== 'object') return false;
+          return (
+            s.slug === slug ||
+            s.cleanSlug === cleanSlug ||
+            s.company?.id === rawSlug ||
+            normalizeSlug(s.company?.name) === slug
+          );
+        });
+        if (matchEntry) {
+          targetKey = matchEntry[0];
+          store = matchEntry[1];
+        }
+      }
+    }
+
+    if (!store || !targetKey) {
+      return res.status(404).json({ ok: false, error: 'Empresa não encontrada no servidor.' });
+    }
+
+    const candPhones = collectStorePhones(store);
+    if (candPhones.length === 0) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Nenhum número de celular cadastrado nesta empresa. Entre em contato com o suporte para recuperar o acesso.'
+      });
+    }
+
+    const phoneMatchesStore = candPhones.some((cp) => phonesMatchExactServer(cp, reqPhoneCanon));
+    if (!phoneMatchesStore) {
+      const prevCount = existingLimit && existingLimit.resetAt > now ? existingLimit.count : 0;
+      resetPasswordAttempts.set(rateKey, {
+        count: prevCount + 1,
+        resetAt: existingLimit && existingLimit.resetAt > now ? existingLimit.resetAt : now + RESET_WINDOW_MS
+      });
+      return res.status(403).json({
+        ok: false,
+        error: 'O número de celular informado não confere com o cadastrado nesta empresa.'
+      });
+    }
+
+    resetPasswordAttempts.delete(rateKey);
+
+    const storeCompId = String(store.company?.id || reqCompanyId || '').trim();
+    const storeNormSlug = normalizeSlug(store.slug || store.company?.slug || store.company?.name || slug);
+    const updatedTimestamp = Date.now();
+
+    const applyPasswordUpdate = (entry: any) => {
+      if (!entry || typeof entry !== 'object') return;
+      entry.accessPassword = cleanNewPassword;
+      entry.hasPassword = true;
+      entry.updatedAt = updatedTimestamp;
+    };
+
+    applyPasswordUpdate(store);
+
+    const candidateAliasKeys = new Set<string>([
+      targetKey,
+      storeNormSlug,
+      cleanSlugAlphanumeric(storeNormSlug),
+      store.slug,
+      store.cleanSlug,
+      storeCompId
+    ].filter((k): k is string => Boolean(k && !k.startsWith('_'))));
+
+    if (Array.isArray(store.previousSlugs)) {
+      for (const ps of store.previousSlugs) {
+        const psNorm = normalizeSlug(String(ps || ''));
+        if (psNorm && !isPlaceholderSlug(psNorm)) {
+          candidateAliasKeys.add(psNorm);
+          candidateAliasKeys.add(cleanSlugAlphanumeric(psNorm));
+        }
+      }
+    }
+
+    for (const [k, rec] of Object.entries(db)) {
+      if (k.startsWith('_') || !rec || typeof rec !== 'object') continue;
+      if (
+        candidateAliasKeys.has(k) &&
+        sameTenantRecordServer(rec, storeCompId, storeNormSlug, candPhones)
+      ) {
+        applyPasswordUpdate(rec);
+      }
+    }
+
+    if (db._shortLinks && typeof db._shortLinks === 'object') {
+      for (const shortRec of Object.values(db._shortLinks) as any[]) {
+        if (
+          shortRec &&
+          typeof shortRec === 'object' &&
+          sameTenantRecordServer(shortRec, storeCompId, storeNormSlug, candPhones)
+        ) {
+          applyPasswordUpdate(shortRec);
+        }
+      }
+    }
+
+    writeDb(db);
+    res.json({ ok: true, hasPassword: true });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: 'Erro interno ao redefinir senha.' });
+  }
+});
+
 // API: Save/Sync Store Catalog and Details (Always persists latest live catalog and pushes live to all connected PWAs)
 app.post('/api/stores/:slug', (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
@@ -1623,6 +1800,13 @@ app.get('/api/admin/extended-trials', (_req, res) => {
 
 app.post('/api/admin/extended-trials', (req, res) => {
   try {
+    const adminPhone = String(req.body?.adminPhone || '').trim();
+    if (!phonesMatchExactServer(adminPhone, '91993192405')) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Apenas a Administradora Márcia Alves (91993192405) pode liberar mais 2 dias grátis.'
+      });
+    }
     const { clients } = req.body || {};
     if (!Array.isArray(clients)) {
       return res.status(400).json({ error: 'Invalid clients array' });

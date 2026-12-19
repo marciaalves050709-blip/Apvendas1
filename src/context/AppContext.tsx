@@ -40,7 +40,8 @@ import {
   areSameCompanyStoreRecords,
   isForeignSeedProductList,
   stripForeignSeedProducts,
-  isRootMaquiagemTopSlug
+  isRootMaquiagemTopSlug,
+  isStaticPublicHost
 } from '../utils/shareHelper';
 import { CLIENT_APP_VERSION, isVersionNewer } from '../config/version';
 import {
@@ -194,7 +195,8 @@ interface AppContextType {
   renewSubscription: () => void;
   // Extended Trial Clients (Liberar +2 Dias de Teste por Nome e Celular)
   extendedTrialClients: ExtendedTrialClient[];
-  addExtendedTrialClient: (clientName: string, clientPhone: string, days?: number, notes?: string) => ExtendedTrialClient;
+  canManageFreeTrialExtensions: boolean;
+  addExtendedTrialClient: (clientName: string, clientPhone: string, days?: number, notes?: string) => ExtendedTrialClient | null;
   removeExtendedTrialClient: (id: string) => void;
   extendTrialForCurrentDevice: (days?: number, clientName?: string, clientPhone?: string) => void;
   checkAndApplyClientTrialExtension: (nameOrPhone: string) => boolean;
@@ -248,9 +250,12 @@ interface AppContextType {
   setCompanyPassword: (pass: string) => void;
   unlockCompanyArea: (pass: string) => boolean;
   verifyCompanyPasswordAsync: (pass: string, options?: { unlock?: boolean }) => Promise<boolean>;
+  resetCompanyPasswordByPhone: (phone: string, newPassword: string, options?: { unlock?: boolean }) => Promise<{ ok: boolean; error?: string }>;
   lockCompanyArea: () => void;
   isCompanyPasswordModalOpen: boolean;
   setIsCompanyPasswordModalOpen: (open: boolean) => void;
+  companyPasswordModalMode: 'unlock' | 'change' | 'forgot';
+  setCompanyPasswordModalMode: (mode: 'unlock' | 'change' | 'forgot') => void;
   openCompanyAreaUnlock: (redirectTab?: ActiveTab) => void;
 
   // Company Sharing & Promotion Modal (Divulgação no WhatsApp, Redes & Link)
@@ -766,6 +771,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const hasCustomCompanyPassword = localHasCustomPassword || serverHasPassword;
 
   const [isCompanyPasswordModalOpen, setIsCompanyPasswordModalOpen] = useState(false);
+  const [companyPasswordModalMode, setCompanyPasswordModalMode] = useState<'unlock' | 'change' | 'forgot'>('unlock');
   const isCompanyPasswordModalOpenRef = useRef<boolean>(isCompanyPasswordModalOpen);
   isCompanyPasswordModalOpenRef.current = isCompanyPasswordModalOpen;
   const [targetTabAfterUnlock, setTargetTabAfterUnlock] = useState<ActiveTab | null>(null);
@@ -795,6 +801,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const destination = redirectTab || 'company-costs';
     targetTabAfterUnlockRef.current = destination;
     setTargetTabAfterUnlock(destination);
+    setCompanyPasswordModalMode('unlock');
     setIsCompanyPasswordModalOpen(true);
   };
 
@@ -899,6 +906,134 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     } catch {}
     return false;
+  };
+
+  const resetCompanyPasswordByPhone = async (
+    phone: string,
+    newPassword: string,
+    options?: { unlock?: boolean }
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const phoneDigits = String(phone || '').replace(/\D/g, '');
+    if (phoneDigits.length < 8) {
+      return { ok: false, error: 'Digite um número de celular válido com DDD.' };
+    }
+    const cleanNew = String(newPassword || '').trim();
+    if (cleanNew.length < 4) {
+      return { ok: false, error: 'A nova senha deve ter no mínimo 4 caracteres.' };
+    }
+    if (cleanNew.length > 120) {
+      return { ok: false, error: 'A nova senha deve ter no máximo 120 caracteres.' };
+    }
+
+    const shouldUnlock = options?.unlock !== false;
+    const storeKey = normalizeStoreSlug(currentCompany?.slug || currentCompany?.name) || activeCompanyId;
+
+    const persistLocalPassword = () => {
+      setCompanyPasswordState(cleanNew);
+      setLocalHasCustomPassword(true);
+      setServerHasPassword(true);
+      try {
+        localStorage.setItem(getTenantKey('company_password', activeCompanyId), cleanNew);
+        localStorage.setItem(getTenantKey('company_has_custom_password', activeCompanyId), 'true');
+        if (activeCompanyId === DEFAULT_COMPANY_ID) {
+          localStorage.setItem('appvendas_company_password', cleanNew);
+        }
+      } catch {}
+    };
+
+    let shouldTryLocalFallback = isStaticPublicHost() || !storeKey;
+
+    if (!isStaticPublicHost() && storeKey) {
+      try {
+        const res = await fetch(`/api/stores/${encodeURIComponent(storeKey)}/reset-password`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            phone: phoneDigits,
+            newPassword: cleanNew,
+            companyId: activeCompanyId
+          })
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (ct.includes('application/json')) {
+          const data = await res.json();
+          if (res.ok && data?.ok) {
+            persistLocalPassword();
+            if (shouldUnlock) applyUnlockSuccess(false);
+            return { ok: true };
+          }
+          if (res.status === 404) {
+            shouldTryLocalFallback = true;
+          } else {
+            return {
+              ok: false,
+              error: data?.error || 'Não foi possível redefinir a senha. Confira o número cadastrado.'
+            };
+          }
+        } else {
+          shouldTryLocalFallback = true;
+        }
+      } catch {
+        shouldTryLocalFallback = true;
+      }
+    }
+
+    if (shouldTryLocalFallback) {
+      const localPhones = collectCompanyPhones(currentCompany, paymentSettings, activeSeller)
+        .map(p => p.phone)
+        .filter(Boolean);
+
+      let candidatePhones = localPhones;
+
+      if (candidatePhones.length === 0 && storeKey) {
+        try {
+          const fsCatalog = await fetchPublicCatalogFromFirestore(storeKey);
+          if (fsCatalog) {
+            const fsPhoneVal = String((fsCatalog as any).company?.phone || fsCatalog.merchantWhatsapp || '');
+            const fsPhones = collectCompanyPhones(
+              {
+                id: activeCompanyId,
+                name: currentCompany?.name || fsCatalog.storeName || '',
+                slug: storeKey,
+                ownerName: currentCompany?.ownerName || '',
+                createdAt: currentCompany?.createdAt || '',
+                phone: fsPhoneVal
+              },
+              {
+                ...paymentSettings,
+                merchantWhatsapp: fsCatalog.merchantWhatsapp || '',
+                sellers: fsCatalog.sellers || [],
+                pixKey: fsCatalog.pixKey || '',
+                pixKeyType: (fsCatalog.pixKeyType || paymentSettings.pixKeyType) as typeof paymentSettings.pixKeyType
+              },
+              undefined
+            ).map(p => p.phone).filter(Boolean);
+            candidatePhones = fsPhones;
+          }
+        } catch {}
+      }
+
+      if (candidatePhones.length === 0) {
+        return {
+          ok: false,
+          error: 'Nenhum número de celular cadastrado nesta empresa. Entre em contato com o suporte para recuperar o acesso.'
+        };
+      }
+
+      const matched = candidatePhones.some(cp => phonesMatch(cp, phoneDigits));
+      if (!matched) {
+        return {
+          ok: false,
+          error: 'O número de celular informado não confere com o cadastrado nesta empresa.'
+        };
+      }
+
+      setCompanyPassword(cleanNew);
+      if (shouldUnlock) applyUnlockSuccess(false);
+      return { ok: true };
+    }
+
+    return { ok: false, error: 'Não foi possível validar o número de celular agora. Tente novamente.' };
   };
 
   const lockCompanyArea = () => {
@@ -1448,9 +1583,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
     };
 
-    // Push any locally cached extended trial clients to server (merge mode) so server never lacks local entries
-    if (extendedTrialClients.length > 0) {
-      const localExtPayload = JSON.stringify({ clients: extendedTrialClients });
+    // Only Márcia Alves's authenticated admin session pushes locally cached extended trial clients (merge mode)
+    const isAdminSessionStored = (() => {
+      try {
+        return (
+          localStorage.getItem('appvendas_test_block_active') !== 'true' &&
+          (localStorage.getItem('appvendas_is_admin') === 'true' ||
+            sessionStorage.getItem('appvendas_admin_session') === 'active' ||
+            localStorage.getItem('appvendas_admin_session') === 'active')
+        );
+      } catch {
+        return false;
+      }
+    })();
+    const initPhones = collectCompanyPhones(currentCompany, paymentSettings, null).map(e => e.phone);
+    const initHasForeignPhone = initPhones.length > 0 && !initPhones.some(p => phonesMatch(p, ADMIN_CONFIG.pixKey));
+    if (isAdminSessionStored && !initHasForeignPhone && extendedTrialClients.length > 0) {
+      const localExtPayload = JSON.stringify({ clients: extendedTrialClients, adminPhone: ADMIN_CONFIG.pixKey });
       fetch('/api/admin/extended-trials', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1737,6 +1886,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       (subscription.lastPaymentRef?.includes('MASTER-ADMIN') ||
        (subscription.subscriptionExpiresAt && new Date(subscription.subscriptionExpiresAt).getFullYear() > 2090)))
   );
+
+  // Strict authorization for "Liberar +2 Dias Grátis": exclusively Administrator Márcia Alves (91993192405)
+  const canManageFreeTrialExtensions = useMemo(() => {
+    const isAdminAuthorized = Boolean(isFirebaseAdmin || isMasterAdmin || isAdmin);
+    if (!isAdminAuthorized) return false;
+    const matchedSeller =
+      paymentSettings?.sellers?.find(s => s.id === paymentSettings.activeSellerId) ||
+      paymentSettings?.sellers?.[0] ||
+      null;
+    const storePhones = collectCompanyPhones(currentCompany, paymentSettings, matchedSeller).map(e => e.phone);
+    const isMarciaPhoneBound = storePhones.some(p => phonesMatch(p, ADMIN_CONFIG.pixKey));
+    const hasForeignStorePhone = storePhones.length > 0 && !isMarciaPhoneBound;
+    return isMarciaPhoneBound || !hasForeignStorePhone;
+  }, [isFirebaseAdmin, isMasterAdmin, isAdmin, currentCompany, paymentSettings]);
 
   // Day 5 Recurring Billing Rule:
   // Subscription expires on Day 5 at 23:59:59. If not renewed, access is immediately blocked!
@@ -2150,7 +2313,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     clientPhone: string, 
     days: number = 2, 
     notes?: string
-  ): ExtendedTrialClient => {
+  ): ExtendedTrialClient | null => {
+    if (!canManageFreeTrialExtensions) {
+      showToast(
+        'error',
+        'Acesso Restrito',
+        'Apenas a Administradora Márcia Alves (91993192405) pode liberar mais 2 dias grátis.'
+      );
+      return null;
+    }
+
     const trimmedName = clientName.trim() || 'Cliente';
     const cleanPhone = clientPhone.replace(/\D/g, '');
     const now = new Date();
@@ -2177,7 +2349,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         localStorage.setItem(STORAGE_EXTENDED_TRIAL_CLIENTS_KEY, JSON.stringify(updated));
       } catch {}
-      const extPayload = JSON.stringify({ clients: updated });
+      const extPayload = JSON.stringify({ clients: updated, adminPhone: ADMIN_CONFIG.pixKey });
       fetch('/api/admin/extended-trials', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2210,13 +2382,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const removeExtendedTrialClient = (id: string) => {
+    if (!canManageFreeTrialExtensions) {
+      showToast(
+        'error',
+        'Acesso Restrito',
+        'Apenas a Administradora Márcia Alves (91993192405) pode remover liberações de teste.'
+      );
+      return;
+    }
+
     const targetToDelete = extendedTrialClients.find(c => c.id === id);
     setExtendedTrialClients(prev => {
       const updated = prev.filter(c => c.id !== id);
       try {
         localStorage.setItem(STORAGE_EXTENDED_TRIAL_CLIENTS_KEY, JSON.stringify(updated));
       } catch {}
-      const extPayload = JSON.stringify({ clients: updated, mode: 'replace' });
+      const extPayload = JSON.stringify({ clients: updated, mode: 'replace', adminPhone: ADMIN_CONFIG.pixKey });
       fetch('/api/admin/extended-trials', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -5897,6 +6078,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         renewSubscription,
         // Extended Trial Clients (Liberar +2 Dias de Teste por Nome e Celular)
         extendedTrialClients,
+        canManageFreeTrialExtensions,
         addExtendedTrialClient,
         removeExtendedTrialClient,
         extendTrialForCurrentDevice,
@@ -5936,9 +6118,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setCompanyPassword,
         unlockCompanyArea,
         verifyCompanyPasswordAsync,
+        resetCompanyPasswordByPhone,
         lockCompanyArea,
         isCompanyPasswordModalOpen,
         setIsCompanyPasswordModalOpen,
+        companyPasswordModalMode,
+        setCompanyPasswordModalMode,
         openCompanyAreaUnlock,
         // Company Sharing & Promotion Modal
         isShareModalOpen,

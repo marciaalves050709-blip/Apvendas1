@@ -14,7 +14,8 @@ import {
   LayoutDashboard, 
   Users,
   Store,
-  CheckCircle2
+  CheckCircle2,
+  Smartphone
 } from 'lucide-react';
 
 interface CompanyProtectedViewProps {
@@ -27,6 +28,7 @@ export const CompanyProtectedView: React.FC<CompanyProtectedViewProps> = ({ tab 
     hasCustomCompanyPassword,
     setActiveTab, 
     setIsCompanyPasswordModalOpen,
+    setCompanyPasswordModalMode,
     showToast,
     currentCompany
   } = useApp();
@@ -181,6 +183,18 @@ export const CompanyProtectedView: React.FC<CompanyProtectedViewProps> = ({ tab 
             <span>Desbloquear Acesso</span>
           </button>
 
+          <button
+            type="button"
+            onClick={() => {
+              setCompanyPasswordModalMode('forgot');
+              setIsCompanyPasswordModalOpen(true);
+            }}
+            className="w-full py-2.5 px-3 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 font-bold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <Smartphone className="w-3.5 h-3.5" />
+            <span>Esqueci minha senha</span>
+          </button>
+
           <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
             <button
               type="button"
@@ -193,7 +207,10 @@ export const CompanyProtectedView: React.FC<CompanyProtectedViewProps> = ({ tab 
 
             <button
               type="button"
-              onClick={() => setIsCompanyPasswordModalOpen(true)}
+              onClick={() => {
+                setCompanyPasswordModalMode('change');
+                setIsCompanyPasswordModalOpen(true);
+              }}
               className="py-2 px-3 text-amber-700 hover:text-amber-900 hover:bg-amber-50 rounded-xl font-bold flex items-center gap-1.5 transition-colors cursor-pointer text-[11px]"
             >
               <KeyRound className="w-3.5 h-3.5" />

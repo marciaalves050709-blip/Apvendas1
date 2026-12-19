@@ -71,10 +71,12 @@ export const CompanyManagementView: React.FC = () => {
     lockCompanyArea,
     companyPassword,
     setCompanyPassword,
+    resetCompanyPasswordByPhone,
     showToast,
     setActiveTab,
     setProductModalProduct,
     extendedTrialClients,
+    canManageFreeTrialExtensions,
     addExtendedTrialClient,
     removeExtendedTrialClient,
     extendTrialForCurrentDevice,
@@ -99,6 +101,12 @@ export const CompanyManagementView: React.FC = () => {
 
   // Active Sub-tab inside Company Area: 'costs' | 'suppliers' | 'pix-whatsapp' | 'extend-trial' | 'security' | 'admin-share-test'
   const [activeSubTab, setActiveSubTab] = useState<'costs' | 'suppliers' | 'pix-whatsapp' | 'extend-trial' | 'security' | 'admin-share-test'>('costs');
+
+  useEffect(() => {
+    if (!canManageFreeTrialExtensions && activeSubTab === 'extend-trial') {
+      setActiveSubTab('costs');
+    }
+  }, [canManageFreeTrialExtensions, activeSubTab]);
 
   // Extend Trial for Client state
   const [newClientName, setNewClientName] = useState('');
@@ -304,6 +312,9 @@ export const CompanyManagementView: React.FC = () => {
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [isForgotPassMode, setIsForgotPassMode] = useState(false);
+  const [forgotPassPhone, setForgotPassPhone] = useState('');
+  const [isResettingPass, setIsResettingPass] = useState(false);
 
   // Financial calculations
   const totalStockCost = useMemo(() => {
@@ -419,18 +430,9 @@ export const CompanyManagementView: React.FC = () => {
     showToast('info', 'Fornecedor Excluído', `O fornecedor "${name}" foi removido.`);
   };
 
-  // Change company password (requires valid current password or master password)
-  const handleSaveNewPassword = (e: React.FormEvent) => {
+  // Change company password (requires valid current password, master password, or registered phone in forgot mode)
+  const handleSaveNewPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    const currTrimmed = currentPassword.trim();
-    const isMaster = checkIsMasterPassword(currTrimmed);
-    const isCurrentMatch = currTrimmed === companyPassword;
-    const isDefaultFallback = currTrimmed === '1234';
-
-    if (!isMaster && !isCurrentMatch && !isDefaultFallback) {
-      showToast('error', 'Senha Atual Incorreta', 'Digite a senha atual da empresa ou a senha mestra para autorizar a alteração.');
-      return;
-    }
 
     const cleanNew = newPassword.trim();
     if (!cleanNew) {
@@ -445,6 +447,41 @@ export const CompanyManagementView: React.FC = () => {
 
     if (cleanNew !== confirmPassword.trim()) {
       showToast('error', 'Senhas Diferentes', 'A confirmação de senha não confere.');
+      return;
+    }
+
+    if (isForgotPassMode) {
+      const phoneDigits = forgotPassPhone.replace(/\D/g, '');
+      if (phoneDigits.length < 8) {
+        showToast('error', 'Celular Inválido', 'Digite o número do celular cadastrado com DDD.');
+        return;
+      }
+      setIsResettingPass(true);
+      try {
+        const result = await resetCompanyPasswordByPhone(phoneDigits, cleanNew, { unlock: false });
+        if (!result.ok) {
+          showToast('error', 'Não Foi Possível Redefinir', result.error || 'O número informado não confere com o cadastrado.');
+          return;
+        }
+        setForgotPassPhone('');
+        setCurrentPassword('');
+        setNewPassword('');
+        setConfirmPassword('');
+        setIsForgotPassMode(false);
+        showToast('success', 'Nova Senha Cadastrada!', 'Sua senha foi redefinida usando o celular cadastrado.');
+      } finally {
+        setIsResettingPass(false);
+      }
+      return;
+    }
+
+    const currTrimmed = currentPassword.trim();
+    const isMaster = checkIsMasterPassword(currTrimmed);
+    const isCurrentMatch = currTrimmed === companyPassword;
+    const isDefaultFallback = currTrimmed === '1234';
+
+    if (!isMaster && !isCurrentMatch && !isDefaultFallback) {
+      showToast('error', 'Senha Atual Incorreta', 'Digite a senha atual ou clique em "Esqueci minha senha".');
       return;
     }
 
@@ -643,23 +680,25 @@ export const CompanyManagementView: React.FC = () => {
           <span>Configurar Pix & WhatsApp da Empresa</span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => setActiveSubTab('extend-trial')}
-          className={`py-2.5 px-4 rounded-t-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-2 border-b-2 whitespace-nowrap ${
-            activeSubTab === 'extend-trial'
-              ? 'border-indigo-600 text-indigo-700 bg-white shadow-2xs'
-              : 'border-transparent text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <Sparkles className="w-4 h-4 text-amber-500" />
-          <span>Liberar Teste (+2 Dias)</span>
-          {extendedTrialClients.length > 0 && (
-            <span className="px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-mono font-bold">
-              {extendedTrialClients.length}
-            </span>
-          )}
-        </button>
+        {canManageFreeTrialExtensions && (
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('extend-trial')}
+            className={`py-2.5 px-4 rounded-t-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-2 border-b-2 whitespace-nowrap ${
+              activeSubTab === 'extend-trial'
+                ? 'border-indigo-600 text-indigo-700 bg-white shadow-2xs'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Sparkles className="w-4 h-4 text-amber-500" />
+            <span>Liberar Teste (+2 Dias)</span>
+            {extendedTrialClients.length > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-mono font-bold">
+                {extendedTrialClients.length}
+              </span>
+            )}
+          </button>
+        )}
 
         <button
           type="button"
@@ -1342,8 +1381,8 @@ export const CompanyManagementView: React.FC = () => {
           </div>
         )}
 
-        {/* ======================= TAB: LIBERAR TESTE (+2 DIAS) ======================= */}
-        {activeSubTab === 'extend-trial' && (
+        {/* ======================= TAB: LIBERAR TESTE (+2 DIAS) — EXCLUSIVO MÁRCIA ALVES (91993192405) ======================= */}
+        {canManageFreeTrialExtensions && activeSubTab === 'extend-trial' && (
           <div className="max-w-2xl mx-auto space-y-5 animate-scale-up">
             <div className="bg-gradient-to-r from-emerald-500/10 via-teal-500/15 to-emerald-500/10 border-2 border-emerald-300 rounded-3xl p-5 shadow-sm space-y-4">
               <div className="flex items-center gap-3 pb-3 border-b border-emerald-200">
@@ -1376,6 +1415,7 @@ export const CompanyManagementView: React.FC = () => {
                     return;
                   }
                   const liberated = addExtendedTrialClient(newClientName.trim(), newClientPhone.trim(), 2);
+                  if (!liberated) return;
                   setLastLiberatedClient(liberated);
                   setNewClientName('');
                   setNewClientPhone('');
@@ -1676,6 +1716,7 @@ export const CompanyManagementView: React.FC = () => {
                                 type="button"
                                 onClick={() => {
                                   const liberated = addExtendedTrialClient(st.company?.name || st.slug, primaryPhone, 2);
+                                  if (!liberated) return;
                                   setLastLiberatedClient(liberated);
                                 }}
                                 className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-black cursor-pointer"
@@ -1847,20 +1888,55 @@ export const CompanyManagementView: React.FC = () => {
             </div>
 
             <form onSubmit={handleSaveNewPassword} className="space-y-4">
-              <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1 flex items-center justify-between">
-                  <span>Senha Atual da Empresa *</span>
-                  <span className="text-[10px] text-slate-400 font-normal">Padrão inicial: 1234</span>
-                </label>
-                <input
-                  type="password"
-                  required
-                  placeholder="****************"
-                  value={currentPassword}
-                  onChange={e => setCurrentPassword(e.target.value)}
-                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-bold text-slate-900 outline-none focus:bg-white focus:border-indigo-600 tracking-widest"
-                />
-              </div>
+              {isForgotPassMode ? (
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-bold text-slate-700 uppercase tracking-wider">
+                      Número do Celular Cadastrado *
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setIsForgotPassMode(false)}
+                      className="text-[11px] font-bold text-indigo-600 hover:text-indigo-800 underline cursor-pointer"
+                    >
+                      Lembrei a senha atual
+                    </button>
+                  </div>
+                  <input
+                    type="tel"
+                    inputMode="tel"
+                    required
+                    placeholder="(91) 99999-9999"
+                    value={forgotPassPhone}
+                    onChange={e => setForgotPassPhone(formatPhoneQuick(e.target.value))}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:bg-white focus:border-indigo-600"
+                  />
+                </div>
+              ) : (
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-bold text-slate-700 uppercase tracking-wider">
+                      Senha Atual da Empresa *
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setIsForgotPassMode(true)}
+                      className="text-[11px] font-bold text-amber-700 hover:text-amber-900 underline cursor-pointer"
+                    >
+                      Esqueci minha senha
+                    </button>
+                  </div>
+                  <input
+                    type="password"
+                    required
+                    placeholder="****************"
+                    value={currentPassword}
+                    onChange={e => setCurrentPassword(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-bold text-slate-900 outline-none focus:bg-white focus:border-indigo-600 tracking-widest"
+                  />
+                  <p className="text-[10px] text-slate-400 mt-1">Padrão inicial: 1234</p>
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
@@ -1893,16 +1969,19 @@ export const CompanyManagementView: React.FC = () => {
               <div className="p-3 bg-amber-50 border border-amber-200 rounded-2xl flex items-start gap-2 text-[11px] text-amber-900">
                 <ShieldCheck className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                 <p>
-                  <strong>Apenas a Empresa Tem Acesso:</strong> Clientes que abrem a loja de compras só veem preços de venda. Esta senha protege o cadastro de fornecedores, custos de reposição e lucratividade real.
+                  {isForgotPassMode
+                    ? 'Informe apenas o celular cadastrado na empresa para validar sua identidade e cadastrar uma nova senha.'
+                    : 'Apenas a Empresa Tem Acesso: Clientes que abrem a loja de compras só veem preços de venda. Esta senha protege o cadastro de fornecedores, custos de reposição e lucratividade real.'}
                 </p>
               </div>
 
               <button
                 type="submit"
-                className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 active:scale-98 text-white rounded-xl text-xs font-black uppercase tracking-wider shadow-md transition-all cursor-pointer flex items-center justify-center gap-2"
+                disabled={isResettingPass}
+                className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 active:scale-98 text-white rounded-xl text-xs font-black uppercase tracking-wider shadow-md transition-all cursor-pointer flex items-center justify-center gap-2 disabled:opacity-60"
               >
                 <Check className="w-4 h-4" />
-                <span>Salvar Nova Senha</span>
+                <span>{isResettingPass ? 'Validando...' : isForgotPassMode ? 'Redefinir Senha' : 'Salvar Nova Senha'}</span>
               </button>
             </form>
           </div>

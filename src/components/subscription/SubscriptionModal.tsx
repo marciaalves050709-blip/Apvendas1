@@ -70,6 +70,7 @@ export const SubscriptionModal: React.FC = () => {
     checkAndApplyAdminCredentials,
     openAdminPasswordModal,
     extendedTrialClients,
+    canManageFreeTrialExtensions,
     addExtendedTrialClient,
     removeExtendedTrialClient,
     extendTrialForCurrentDevice,
@@ -181,7 +182,13 @@ export const SubscriptionModal: React.FC = () => {
       return;
     }
 
+    if (!canManageFreeTrialExtensions) {
+      showToast('error', 'Acesso Restrito', 'Apenas a Administradora Márcia Alves (91993192405) pode liberar mais 2 dias grátis.');
+      return;
+    }
+
     const created = addExtendedTrialClient(name, phone, 2);
+    if (!created) return;
     setLastLiberatedClient(created);
     setNewClientName('');
     setNewClientPhone('');
@@ -582,7 +589,8 @@ export const SubscriptionModal: React.FC = () => {
                 )}
               </div>
 
-              {/* Área da Administradora: Liberar Cliente para Estender Teste por +2 Dias */}
+              {/* Área da Administradora Márcia Alves (91993192405): Liberar Cliente para Estender Teste por +2 Dias */}
+              {canManageFreeTrialExtensions && (
               <div className="bg-gradient-to-br from-indigo-950 via-slate-900 to-indigo-900 text-white rounded-2xl p-4 sm:p-5 border-2 border-indigo-400 shadow-md space-y-4">
                 <div className="flex items-center justify-between flex-wrap gap-2 border-b border-indigo-800 pb-3">
                   <div className="flex items-center gap-2.5">
@@ -828,6 +836,7 @@ export const SubscriptionModal: React.FC = () => {
                                   type="button"
                                   onClick={() => {
                                     const created = addExtendedTrialClient(st.company?.name || st.slug, primaryPhone, 2);
+                                    if (!created) return;
                                     setLastLiberatedClient(created);
                                   }}
                                   className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[10px] font-black cursor-pointer shrink-0"
@@ -903,6 +912,7 @@ export const SubscriptionModal: React.FC = () => {
                   })()}
                 </div>
               </div>
+              )}
 
               {/* Área de Teste da Administradora: Celular + Empresa + Link Compartilhar */}
               <AdminShareTestPanel

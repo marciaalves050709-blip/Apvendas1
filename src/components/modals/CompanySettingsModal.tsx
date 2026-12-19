@@ -56,6 +56,7 @@ export const CompanySettingsModal: React.FC = () => {
     openAdminPasswordModal,
     setClientTestMode,
     verifyCompanyPasswordAsync,
+    resetCompanyPasswordByPhone,
     hasCustomCompanyPassword,
     setCompanyPassword,
     openShareModal
@@ -86,6 +87,9 @@ export const CompanySettingsModal: React.FC = () => {
   const [newCompanyPass, setNewCompanyPass] = useState('');
   const [confirmCompanyPass, setConfirmCompanyPass] = useState('');
   const [passwordError, setPasswordError] = useState('');
+  const [isForgotPasswordMode, setIsForgotPasswordMode] = useState(false);
+  const [forgotPasswordPhone, setForgotPasswordPhone] = useState('');
+  const [isResettingPassword, setIsResettingPassword] = useState(false);
 
   React.useEffect(() => {
     if (isCompanyModalOpen) {
@@ -222,19 +226,6 @@ export const CompanySettingsModal: React.FC = () => {
     e.preventDefault();
     setPasswordError('');
 
-    const currTrimmed = currentCompanyPass.trim();
-    const isMaster = checkIsMasterPassword(currTrimmed);
-    const isValidCurrent = isMaster || await verifyCompanyPasswordAsync(currTrimmed, { unlock: false });
-
-    if (!isValidCurrent) {
-      setPasswordError(
-        hasCustomCompanyPassword
-          ? 'Senha atual incorreta! Digite a senha atual desta empresa.'
-          : 'Senha atual incorreta! Digite a senha atual (padrão inicial 1234).'
-      );
-      return;
-    }
-
     const cleanNew = newCompanyPass.trim();
     if (!cleanNew) {
       setPasswordError('Digite a nova senha.');
@@ -248,6 +239,46 @@ export const CompanySettingsModal: React.FC = () => {
 
     if (cleanNew !== confirmCompanyPass.trim()) {
       setPasswordError('A confirmação da nova senha não confere.');
+      return;
+    }
+
+    if (isForgotPasswordMode) {
+      const phoneDigits = forgotPasswordPhone.replace(/\D/g, '');
+      if (phoneDigits.length < 8) {
+        setPasswordError('Digite o número do celular cadastrado com DDD.');
+        return;
+      }
+      setIsResettingPassword(true);
+      try {
+        const result = await resetCompanyPasswordByPhone(phoneDigits, cleanNew, { unlock: false });
+        if (!result.ok) {
+          setPasswordError(result.error || 'Não foi possível validar o número de celular.');
+          return;
+        }
+        showToast('success', 'Nova Senha Cadastrada!', 'Sua senha foi redefinida usando o celular cadastrado.');
+        setForgotPasswordPhone('');
+        setCurrentCompanyPass('');
+        setNewCompanyPass('');
+        setConfirmCompanyPass('');
+        setIsForgotPasswordMode(false);
+        setPasswordError('');
+        setTab('edit');
+      } finally {
+        setIsResettingPassword(false);
+      }
+      return;
+    }
+
+    const currTrimmed = currentCompanyPass.trim();
+    const isMaster = checkIsMasterPassword(currTrimmed);
+    const isValidCurrent = isMaster || await verifyCompanyPasswordAsync(currTrimmed, { unlock: false });
+
+    if (!isValidCurrent) {
+      setPasswordError(
+        hasCustomCompanyPassword
+          ? 'Senha atual incorreta! Se esqueceu, clique em "Esqueci minha senha".'
+          : 'Senha atual incorreta! Digite a senha atual (padrão inicial 1234) ou clique em "Esqueci minha senha".'
+      );
       return;
     }
 
@@ -967,30 +998,83 @@ export const CompanySettingsModal: React.FC = () => {
               <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl flex items-start gap-3">
                 <KeyRound className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
                 <div className="text-xs text-amber-950 leading-relaxed">
-                  <strong>Área da Empresa (Custos & Fornecedores):</strong> Esta senha protege as informações financeiras da sua empresa. Os clientes que abrem a loja só veem os preços de venda e o carrinho.
+                  {isForgotPasswordMode ? (
+                    <>
+                      <strong>Recuperar Senha:</strong> Informe o número do celular cadastrado nesta empresa e cadastre sua nova senha. Não é necessário informar a senha atual.
+                    </>
+                  ) : (
+                    <>
+                      <strong>Área da Empresa (Custos & Fornecedores):</strong> Esta senha protege as informações financeiras da sua empresa. Os clientes que abrem a loja só veem os preços de venda e o carrinho.
+                    </>
+                  )}
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5 flex items-center justify-between">
-                  <span>Senha Atual da Empresa *</span>
+              {isForgotPasswordMode ? (
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-xs font-bold text-slate-700 uppercase tracking-wider">
+                      Número do Celular Cadastrado *
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsForgotPasswordMode(false);
+                        setPasswordError('');
+                      }}
+                      className="text-[11px] font-bold text-indigo-600 hover:text-indigo-800 underline cursor-pointer"
+                    >
+                      Lembrei a senha atual
+                    </button>
+                  </div>
+                  <input
+                    type="tel"
+                    inputMode="tel"
+                    required
+                    autoFocus
+                    placeholder="(91) 99999-9999"
+                    value={forgotPasswordPhone}
+                    onChange={e => {
+                      setForgotPasswordPhone(formatPhoneQuick(e.target.value));
+                      setPasswordError('');
+                    }}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 outline-none focus:bg-white focus:border-indigo-600"
+                  />
+                </div>
+              ) : (
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-xs font-bold text-slate-700 uppercase tracking-wider">
+                      Senha Atual da Empresa *
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsForgotPasswordMode(true);
+                        setPasswordError('');
+                      }}
+                      className="text-[11px] font-bold text-amber-700 hover:text-amber-900 underline cursor-pointer"
+                    >
+                      Esqueci minha senha
+                    </button>
+                  </div>
+                  <input
+                    type="password"
+                    required
+                    autoFocus
+                    placeholder="****************"
+                    value={currentCompanyPass}
+                    onChange={e => {
+                      setCurrentCompanyPass(e.target.value);
+                      setPasswordError('');
+                    }}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-bold text-slate-900 outline-none focus:bg-white focus:border-indigo-600 tracking-widest"
+                  />
                   {!hasCustomCompanyPassword && (
-                    <span className="text-[10px] text-slate-400 font-mono">Padrão inicial: 1234</span>
+                    <p className="text-[10px] text-slate-400 font-mono mt-1">Padrão inicial: 1234</p>
                   )}
-                </label>
-                <input
-                  type="password"
-                  required
-                  autoFocus
-                  placeholder="****************"
-                  value={currentCompanyPass}
-                  onChange={e => {
-                    setCurrentCompanyPass(e.target.value);
-                    setPasswordError('');
-                  }}
-                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-bold text-slate-900 outline-none focus:bg-white focus:border-indigo-600 tracking-widest"
-                />
-              </div>
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
@@ -1037,6 +1121,7 @@ export const CompanySettingsModal: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setTab('edit');
+                    setIsForgotPasswordMode(false);
                     setPasswordError('');
                   }}
                   className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold text-xs cursor-pointer transition-colors"
@@ -1045,10 +1130,11 @@ export const CompanySettingsModal: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-700 active:scale-98 text-white rounded-xl font-black text-xs uppercase tracking-wider shadow-md shadow-emerald-600/30 transition-all cursor-pointer flex items-center justify-center gap-2"
+                  disabled={isResettingPassword}
+                  className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-700 active:scale-98 text-white rounded-xl font-black text-xs uppercase tracking-wider shadow-md shadow-emerald-600/30 transition-all cursor-pointer flex items-center justify-center gap-2 disabled:opacity-60"
                 >
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>Gravar Nova Senha</span>
+                  <span>{isResettingPassword ? 'Validando...' : isForgotPasswordMode ? 'Redefinir Senha' : 'Gravar Nova Senha'}</span>
                 </button>
               </div>
             </form>
